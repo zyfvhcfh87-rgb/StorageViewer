@@ -22,12 +22,120 @@ public enum FileCategory: String, CaseIterable, Sendable {
     }
 
     public static func classify(name: String) -> FileCategory {
+        var copy = name
+        if let fast = copy.withUTF8({ classifyUTF8($0) }) {
+            return fast
+        }
         let ext = fastExtension(name)
         if ext.isEmpty {
             return exactNameMap[asciiLowercased(name[...])] ?? .other
         }
         return extensionMap[ext] ?? .other
     }
+
+    /// Zero-allocation UTF-8 classification for ASCII extensions and exact code filenames.
+    public static func classifyUTF8(_ bytes: UnsafeBufferPointer<UInt8>) -> FileCategory? {
+        let count = bytes.count
+        guard count > 0 else { return .other }
+
+        var dot = count - 1
+        while dot > 0 && bytes[dot] != 0x2E {
+            dot -= 1
+        }
+
+        if dot == 0 || bytes[dot] != 0x2E {
+            guard count >= 7 && count <= 14 else { return .other }
+            return classifyExactNameUTF8(bytes)
+        }
+
+        let extStart = dot + 1
+        let extLen = count - extStart
+        guard extLen > 0 else { return .other }
+
+        if extLen <= 8 {
+            var key: UInt64 = 0
+            for i in extStart..<count {
+                let b = bytes[i]
+                if b >= 0x80 { return nil }
+                let lower = (b >= 0x41 && b <= 0x5A) ? (b &+ 32) : b
+                key = (key << 8) | UInt64(lower)
+            }
+            return shortExtensionTable[key] ?? .other
+        }
+
+        if extLen == 9 && asciiEqualsLower(bytes, start: extStart, expected: "gitignore") {
+            return .code
+        }
+        if extLen == 12 && asciiEqualsLower(bytes, start: extStart, expected: "editorconfig") {
+            return .code
+        }
+        if extLen == 13 && asciiEqualsLower(bytes, start: extStart, expected: "gitattributes") {
+            return .code
+        }
+        return .other
+    }
+
+    private static func classifyExactNameUTF8(_ bytes: UnsafeBufferPointer<UInt8>) -> FileCategory {
+        switch bytes.count {
+        case 7:
+            if asciiEqualsLower(bytes, start: 0, expected: "gemfile")
+                || asciiEqualsLower(bytes, start: 0, expected: "podfile") {
+                return .code
+            }
+        case 8:
+            if asciiEqualsLower(bytes, start: 0, expected: "makefile")
+                || asciiEqualsLower(bytes, start: 0, expected: "rakefile") {
+                return .code
+            }
+        case 10:
+            if asciiEqualsLower(bytes, start: 0, expected: "dockerfile")
+                || asciiEqualsLower(bytes, start: 0, expected: ".gitignore") {
+                return .code
+            }
+        case 13:
+            if asciiEqualsLower(bytes, start: 0, expected: "containerfile")
+                || asciiEqualsLower(bytes, start: 0, expected: ".editorconfig") {
+                return .code
+            }
+        case 14:
+            if asciiEqualsLower(bytes, start: 0, expected: ".gitattributes") {
+                return .code
+            }
+        default:
+            break
+        }
+        return .other
+    }
+
+    private static func asciiEqualsLower(_ bytes: UnsafeBufferPointer<UInt8>, start: Int, expected: StaticString) -> Bool {
+        let len = expected.utf8CodeUnitCount
+        guard start + len == bytes.count else { return false }
+        return expected.withUTF8Buffer { exp in
+            for i in 0..<len {
+                let b = bytes[start + i]
+                let lower = (b >= 0x41 && b <= 0x5A) ? (b &+ 32) : b
+                if lower != exp[i] { return false }
+            }
+            return true
+        }
+    }
+
+    private static func packASCII(_ ext: String) -> UInt64 {
+        var key: UInt64 = 0
+        for b in ext.utf8 {
+            key = (key << 8) | UInt64(b)
+        }
+        return key
+    }
+
+    private static let shortExtensionTable: [UInt64: FileCategory] = {
+        var table: [UInt64: FileCategory] = [:]
+        table.reserveCapacity(extensionMap.count)
+        for (ext, cat) in extensionMap where ext.utf8.count <= 8 {
+            table[packASCII(ext)] = cat
+        }
+        return table
+    }()
 
     /// Extracts and lowercases the path extension without Objective-C bridging.
     private static func fastExtension(_ name: String) -> String {

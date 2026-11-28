@@ -206,4 +206,70 @@ final class LayoutTests: XCTestCase {
             XCTAssertFalse(folderShare.isEmpty)
         }
     }
+
+    func testByteFormatEdgeCasesAndConcurrentSafety() {
+        XCTAssertEqual(ByteFormat.bytes(-1536), "-1.50 KB")
+        XCTAssertEqual(ByteFormat.bytes(999), "999 B")
+        XCTAssertEqual(ByteFormat.bytes(1023), "1,023 B")
+        XCTAssertEqual(ByteFormat.count(0), "0")
+        XCTAssertEqual(ByteFormat.count(1_234_567), "1,234,567")
+        XCTAssertEqual(ByteFormat.count(-42_000), "-42,000")
+        XCTAssertEqual(ByteFormat.percent(100, of: 100), "100.0%")
+
+        DispatchQueue.concurrentPerform(iterations: 8) { worker in
+            for i in 0..<500 {
+                let bytes = Int64((worker * 500 + i) * 3)
+                XCTAssertFalse(ByteFormat.bytes(bytes).isEmpty)
+                XCTAssertFalse(ByteFormat.count(i * 1000).isEmpty)
+            }
+        }
+    }
+
+    func testUnicodeFilterAndCappedSearch() {
+        XCTAssertTrue(NameFilter.matches(name: "Café_Notes.txt", query: "cafe"))
+        XCTAssertTrue(NameFilter.matches(name: "Café_Notes.txt", query: "e"))
+        XCTAssertTrue(NameFilter.matches(name: "Cafe_Notes.txt", query: "café"))
+        XCTAssertTrue(NameFilter.matches(name: "写真_2026.png", query: "写真"))
+        XCTAssertFalse(NameFilter.matches(name: "a", query: "ab"))
+
+        let children = (0..<50).map { i in
+            FileNode(name: "item_\(i).txt", isDirectory: false, byteSize: Int64(1000 - i), category: .documents)
+        }
+        let result = NameFilter.search(children: children, query: "item", parentSize: 50_000, rowLimit: 10)
+        XCTAssertEqual(result.rows.count, 10)
+        XCTAssertEqual(result.matchedTopCount, 50)
+        XCTAssertTrue(result.hasMore)
+        XCTAssertEqual(result.brightIDs.count, 50)
+        XCTAssertEqual(result.rows.first?.node.name, "item_0.txt")
+    }
+
+    func testFileCategorySpecialCases() {
+        XCTAssertEqual(FileCategory.classify(name: "foo.gitignore"), .code)
+        XCTAssertEqual(FileCategory.classify(name: "a.editorconfig"), .code)
+        XCTAssertEqual(FileCategory.classify(name: "b.gitattributes"), .code)
+        XCTAssertEqual(FileCategory.classify(name: ".gitignore"), .code)
+        XCTAssertEqual(FileCategory.classify(name: "Dockerfile"), .code)
+        XCTAssertEqual(FileCategory.classify(name: "Containerfile"), .code)
+        XCTAssertEqual(FileCategory.classify(name: "Gemfile"), .code)
+        XCTAssertEqual(FileCategory.classify(name: "Podfile"), .code)
+        XCTAssertEqual(FileCategory.classify(name: "写真.PNG"), .images)
+        XCTAssertEqual(FileCategory.classify(name: "café.PDF"), .documents)
+    }
+
+    func testLayoutNodesMatchesLayoutEntries() {
+        let nodes = (0..<40).map { i in
+            FileNode(name: "n\(i)", isDirectory: false, byteSize: Int64((i % 7) * 100 + 50), category: .other)
+        }
+        let bounds = CGRect(x: 0, y: 0, width: 640, height: 480)
+        let fromNodes = TreemapLayout.layoutNodes(nodes, in: bounds)
+        let fromEntries = TreemapLayout.layout(entries: nodes.map { ($0.id, $0.byteSize) }, in: bounds)
+        XCTAssertEqual(fromNodes.count, fromEntries.count)
+        for (a, b) in zip(fromNodes, fromEntries) {
+            XCTAssertEqual(a.node.id, b.id)
+            XCTAssertEqual(a.rect.minX, b.rect.minX, accuracy: 0.001)
+            XCTAssertEqual(a.rect.minY, b.rect.minY, accuracy: 0.001)
+            XCTAssertEqual(a.rect.width, b.rect.width, accuracy: 0.001)
+            XCTAssertEqual(a.rect.height, b.rect.height, accuracy: 0.001)
+        }
+    }
 }

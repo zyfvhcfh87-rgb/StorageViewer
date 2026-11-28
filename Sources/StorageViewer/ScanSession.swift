@@ -58,7 +58,21 @@ final class ScanSession {
     }
 
     init() {
-        startPoints = Self.makeStartPoints()
+        startPoints = [
+            StartPoint(
+                id: "home",
+                title: "Home",
+                url: FileManager.default.homeDirectoryForCurrentUser
+            )
+        ]
+        Task {
+            let points = await Task.detached(priority: .utility) {
+                Self.makeStartPoints()
+            }.value
+            if self.startPoints != points {
+                self.startPoints = points
+            }
+        }
     }
 
     var statusLine: String {
@@ -117,8 +131,14 @@ final class ScanSession {
         let displayName = Self.displayName(for: url)
         let switchingFolder = rootURL?.standardizedFileURL != url.standardizedFileURL
 
+        let oldRoot = root
         phase = .scanning
         root = nil
+        if let oldRoot {
+            DispatchQueue.global(qos: .utility).async {
+                _ = oldRoot
+            }
+        }
         rootURL = url
         rootTitle = displayName
         setChain([])

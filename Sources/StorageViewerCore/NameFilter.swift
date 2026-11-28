@@ -1,7 +1,7 @@
 import Foundation
 
 public enum NameFilter {
-    public struct Row {
+    public struct Row: @unchecked Sendable {
         public var node: FileNode
         public var depth: Int
         public var parentSize: Int64
@@ -11,6 +11,95 @@ public enum NameFilter {
             self.depth = depth
             self.parentSize = parentSize
         }
+    }
+
+    public struct SearchResult: @unchecked Sendable {
+        public var rows: [Row]
+        public var matchedTopCount: Int
+        public var brightIDs: Set<UUID>
+        public var hasMore: Bool
+
+        public init(rows: [Row], matchedTopCount: Int, brightIDs: Set<UUID>, hasMore: Bool) {
+            self.rows = rows
+            self.matchedTopCount = matchedTopCount
+            self.brightIDs = brightIDs
+            self.hasMore = hasMore
+        }
+    }
+
+    /// Single-pass capped search returning the largest matching rows first, plus bright IDs and total top-level match count.
+    public static func search(
+        children: [FileNode],
+        query: String,
+        parentSize: Int64,
+        rowLimit: Int?,
+        isCancelled: () -> Bool = { false }
+    ) -> SearchResult {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return SearchResult(rows: [], matchedTopCount: children.count, brightIDs: [], hasMore: false)
+        }
+
+        let matcher = Matcher(trimmed: trimmed)
+        var ids = Set<UUID>()
+        var steps = 0
+        var aborted = false
+
+        func markHits(_ node: FileNode) -> Bool {
+            if aborted { return false }
+            steps &+= 1
+            if (steps & 4095) == 0, isCancelled() {
+                aborted = true
+                return false
+            }
+            var hit = matcher.matches(node.name)
+            if node.isDirectory {
+                for child in node.children {
+                    if markHits(child) {
+                        hit = true
+                    }
+                    if aborted { return false }
+                }
+            }
+            if hit { ids.insert(node.id) }
+            return hit
+        }
+
+        var matchedTopCount = 0
+        for node in children {
+            if markHits(node) {
+                matchedTopCount += 1
+            }
+            if aborted {
+                return SearchResult(rows: [], matchedTopCount: 0, brightIDs: [], hasMore: false)
+            }
+        }
+
+        var rows: [Row] = []
+        rows.reserveCapacity(rowLimit.map { min($0, ids.count) } ?? ids.count)
+        var hasMore = false
+
+        func collect(_ nodes: [FileNode], depth: Int, parentSize: Int64) {
+            for node in nodes where ids.contains(node.id) {
+                if let rowLimit, rows.count >= rowLimit {
+                    hasMore = true
+                    return
+                }
+                rows.append(Row(node: node, depth: depth, parentSize: parentSize))
+                if node.isDirectory {
+                    collect(node.children, depth: depth + 1, parentSize: node.byteSize)
+                    if hasMore { return }
+                }
+            }
+        }
+        collect(children, depth: 0, parentSize: parentSize)
+
+        return SearchResult(
+            rows: rows,
+            matchedTopCount: matchedTopCount,
+            brightIDs: ids,
+            hasMore: hasMore
+        )
     }
 
     public static func matches(name: String, query: String) -> Bool {

@@ -46,6 +46,11 @@ struct DialScanView: View {
 private struct TickRing: View {
     var animate: Bool
 
+    private static let tickCount = 72
+    private static let unitVectors: [(dx: CGFloat, dy: CGFloat)] = (0..<tickCount).map { index in
+        let theta = -Double.pi / 2 + (Double(index) / Double(tickCount)) * 2 * Double.pi
+        return (CGFloat(cos(theta)), CGFloat(sin(theta)))
+    }
     private static let inactiveColor = Color(red: 0x2c / 255, green: 0x2c / 255, blue: 0x2c / 255)
     private static let tailColor = Color(red: 0x1d / 255, green: 0x3d / 255, blue: 0x6e / 255)
     private static let midColor = Color(red: 0x2c / 255, green: 0x5e / 255, blue: 0xa8 / 255)
@@ -59,7 +64,7 @@ private struct TickRing: View {
                 : 0.36
             let phase = rawPhase < 0 ? rawPhase + 1 : rawPhase
             Canvas { context, size in
-                let ticks = 72
+                let ticks = Self.tickCount
                 let span = 0.27
                 let center = CGPoint(x: size.width / 2, y: size.height / 2)
                 let radius = min(size.width, size.height) * 0.43
@@ -75,15 +80,13 @@ private struct TickRing: View {
                 var head = Path()
 
                 for index in 0..<ticks {
-                    let theta = -Double.pi / 2 + (Double(index) / Double(ticks)) * 2 * Double.pi
                     var along = Double(index) - start
                     along.formTruncatingRemainder(dividingBy: Double(ticks))
                     if along < 0 { along += Double(ticks) }
 
-                    let dx = CGFloat(cos(theta))
-                    let dy = CGFloat(sin(theta))
-                    let p0 = CGPoint(x: center.x + dx * inner, y: center.y + dy * inner)
-                    let p1 = CGPoint(x: center.x + dx * outer, y: center.y + dy * outer)
+                    let vec = Self.unitVectors[index]
+                    let p0 = CGPoint(x: center.x + vec.dx * inner, y: center.y + vec.dy * inner)
+                    let p1 = CGPoint(x: center.x + vec.dx * outer, y: center.y + vec.dy * outer)
 
                     if along >= count {
                         inactive.move(to: p0)

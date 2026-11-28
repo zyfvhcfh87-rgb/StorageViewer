@@ -60,7 +60,64 @@ public enum TreemapLayout {
     }
 
     public static func layout(nodes: [FileNode], in bounds: CGRect) -> [TreemapItem] {
-        layout(entries: nodes.map { ($0.id, $0.byteSize) }, in: bounds)
+        layoutNodes(nodes, in: bounds).map { TreemapItem(id: $0.node.id, rect: $0.rect) }
+    }
+
+    /// Direct node-preserving squarified layout avoiding UUID lookup dictionary reconstruction.
+    public static func layoutNodes(_ nodes: [FileNode], in bounds: CGRect) -> [(node: FileNode, rect: CGRect)] {
+        guard !bounds.isNull,
+              bounds.size.width > 0, bounds.size.height > 0,
+              bounds.origin.x.isFinite, bounds.origin.y.isFinite,
+              bounds.size.width.isFinite, bounds.size.height.isFinite else {
+            return []
+        }
+
+        var usable: [FileNode] = []
+        usable.reserveCapacity(nodes.count)
+        var total = 0.0
+        var alreadySorted = true
+        var prevSize = Int64.max
+        var prevID: UUID?
+
+        for node in nodes where node.byteSize > 0 {
+            if node.byteSize > prevSize || (node.byteSize == prevSize && prevID.map({ uuidLessThan(node.id, $0) }) == true) {
+                alreadySorted = false
+            }
+            prevSize = node.byteSize
+            prevID = node.id
+            usable.append(node)
+            total += Double(node.byteSize)
+        }
+        guard !usable.isEmpty, total > 0 else { return [] }
+
+        if !alreadySorted {
+            usable.sort { lhs, rhs in
+                if lhs.byteSize != rhs.byteSize { return lhs.byteSize > rhs.byteSize }
+                return uuidLessThan(lhs.id, rhs.id)
+            }
+        }
+
+        let area = Double(bounds.width) * Double(bounds.height)
+        let scale = area / total
+        let weights = usable.map { Double($0.byteSize) * scale }
+        let rects = squarify(
+            weights,
+            x: Double(bounds.minX),
+            y: Double(bounds.minY),
+            dx: Double(bounds.width),
+            dy: Double(bounds.height)
+        )
+
+        var items: [(node: FileNode, rect: CGRect)] = []
+        items.reserveCapacity(usable.count)
+        for index in 0..<min(usable.count, rects.count) {
+            let rect = rects[index]
+            items.append((
+                usable[index],
+                CGRect(x: rect.x, y: rect.y, width: max(0, rect.w), height: max(0, rect.h))
+            ))
+        }
+        return items
     }
 
     private struct RectD {

@@ -249,27 +249,19 @@ struct TreemapView: View {
 
     private func blocks(_ nodes: [FileNode], owner: UUID, in canvas: CGRect) -> [PlacedBlock] {
         layouts.blocks(owner: owner, size: canvas.size, revision: revision) {
-            let layout = TreemapLayout.layout(nodes: nodes, in: canvas)
-            var lookup: [UUID: FileNode] = [:]
-            lookup.reserveCapacity(nodes.count)
-            for node in nodes {
-                lookup[node.id] = node
-            }
+            let placed = TreemapLayout.layoutNodes(nodes, in: canvas)
             var result: [PlacedBlock] = []
-            result.reserveCapacity(layout.count)
-            for item in layout {
-                guard let node = lookup[item.id] else { continue }
-                let tone = BlockTone(node: node)
-                let pad = padded(item.rect)
-                let prepared = pad.width > 16 && pad.height > 16 ? markDrawing(for: tone, in: pad) : nil
-                let measure = pad.width > 44 && pad.height > 14 ? LabelMeasure(node: node) : nil
+            result.reserveCapacity(min(placed.count, 512))
+            for item in placed {
+                let rect = item.rect
+                guard rect.width > 0.4, rect.height > 0.4 else { continue }
+                let pad = padded(rect)
+                let measure = pad.width > 44 && pad.height > 14 ? LabelMeasure(node: item.node) : nil
                 result.append(PlacedBlock(
-                    node: node,
-                    rect: item.rect,
-                    tone: tone,
-                    measure: measure,
-                    prepared: prepared,
-                    preparedRect: pad
+                    node: item.node,
+                    rect: rect,
+                    tone: BlockTone(node: item.node),
+                    measure: measure
                 ))
             }
             return result
@@ -353,23 +345,19 @@ private struct BaseTreemapCanvas: View, Equatable {
         let dimmed = isBlockDimmed(block.node, bright: bright)
         let strength = (dimmed ? 0.16 : 1) * opacity
         let path = Path(rect)
-        let tone = block.tone
-        var layer = context
-        layer.clip(to: path)
-        layer.fill(path, with: .color(Theme.color(for: block.node.category).opacity(strength)))
+        context.fill(path, with: .color(Theme.color(for: block.node.category).opacity(strength)))
         if !dimmed, rect.width > 16, rect.height > 16, opacity > 0.4 {
-            let mark = (tone.lightMark ? Color.white : Color.black).opacity(CGFloat(BlockPattern.markOpacity) * opacity)
-            if let prepared = block.prepared, block.preparedRect.width > 0.01, block.preparedRect.height > 0.01 {
-                if block.preparedRect != rect {
-                    let scale = rect.width / block.preparedRect.width
-                    var transform = CGAffineTransform(scaleX: scale, y: scale)
-                    transform.tx = rect.minX - block.preparedRect.minX * scale
-                    transform.ty = rect.minY - block.preparedRect.minY * scale
-                    layer.transform = transform
-                }
-                paint(prepared, color: mark, into: &layer)
+            let tile = PatternTileBank.tile(for: block.tone.grain.pattern, light: block.tone.lightMark)
+            let origin = CGPoint(
+                x: rect.minX + block.tone.grain.phaseX,
+                y: rect.minY + block.tone.grain.phaseY
+            )
+            if opacity >= 0.999 {
+                context.fill(path, with: .tiledImage(tile, origin: origin))
             } else {
-                paint(markDrawing(for: tone, in: rect), color: mark, into: &layer)
+                var patternContext = context
+                patternContext.opacity = Double(opacity)
+                patternContext.fill(path, with: .tiledImage(tile, origin: origin))
             }
         }
     }
@@ -806,68 +794,205 @@ private struct BlockTone {
     }
 }
 
-private struct MarkDrawing {
-    var fills = Path()
-    var strokes: [(width: CGFloat, path: Path)] = []
-}
+/// Pre-rendered 2x Retina repeating GPU tiles for all 15 block patterns (light + dark).
+/// Built once on first use (< 50 KB total), replacing per-block CPU vector path construction.
+@MainActor
+private enum PatternTileBank {
+    private static let scale: CGFloat = 2.0
+    private static let darkTiles: [BlockPattern: Image] = buildTiles(light: false)
+    private static let lightTiles: [BlockPattern: Image] = buildTiles(light: true)
 
-private func markDrawing(for tone: BlockTone, in rect: CGRect) -> MarkDrawing {
-    let primitives = tone.grain.pattern.primitives(in: rect, phaseX: tone.grain.phaseX, phaseY: tone.grain.phaseY)
-    var drawing = MarkDrawing()
-    var strokes: [CGFloat: Path] = [:]
-
-    func addStroke(width: CGFloat, _ build: (inout Path) -> Void) {
-        build(&strokes[width, default: Path()])
+    static func tile(for pattern: BlockPattern, light: Bool) -> Image {
+        let bank = light ? lightTiles : darkTiles
+        return bank[pattern] ?? Image(systemName: "square")
     }
 
-    for primitive in primitives {
-        switch primitive {
-        case .fillEllipse(let rect):
-            drawing.fills.addEllipse(in: rect)
-        case .strokeEllipse(let rect, let width):
-            addStroke(width: width) { path in
-                path.addEllipse(in: rect)
-            }
-        case .strokeRect(let rect, let width):
-            addStroke(width: width) { path in
-                path.addRect(rect)
-            }
-        case .stroke(let points, let width, let closed):
-            guard points.count >= 2 else { continue }
-            addStroke(width: width) { path in
-                path.move(to: points[0])
-                for point in points.dropFirst() {
-                    path.addLine(to: point)
-                }
-                if closed { path.closeSubpath() }
-            }
-        case .strokeArc(let center, let radius, let start, let end, let width):
-            addStroke(width: width) { path in
-                path.move(to: CGPoint(x: center.x + cos(start) * radius, y: center.y + sin(start) * radius))
-                path.addArc(
-                    center: center,
-                    radius: radius,
-                    startAngle: .radians(start),
-                    endAngle: .radians(end),
-                    clockwise: false
-                )
+    private static func buildTiles(light: Bool) -> [BlockPattern: Image] {
+        var result: [BlockPattern: Image] = [:]
+        for pattern in BlockPattern.allCases {
+            if let cg = renderTile(pattern, light: light) {
+                result[pattern] = Image(decorative: cg, scale: scale)
             }
         }
+        return result
     }
-    drawing.strokes = strokes.sorted { $0.key < $1.key }.map { ($0.key, $0.value) }
-    return drawing
-}
 
-private func paint(_ drawing: MarkDrawing, color: Color, into context: inout GraphicsContext) {
-    if !drawing.fills.isEmpty {
-        context.fill(drawing.fills, with: .color(color))
+    private static func tileSize(for pattern: BlockPattern) -> CGSize {
+        switch pattern {
+        case .dots: CGSize(width: 8, height: 8)
+        case .obliqueDashes: CGSize(width: 11, height: 11)
+        case .horizontalDashes: CGSize(width: 11, height: 15)
+        case .verticalDashes: CGSize(width: 15, height: 11)
+        case .waves: CGSize(width: 13, height: 8)
+        case .squares: CGSize(width: 10, height: 10)
+        case .bubbles: CGSize(width: 14, height: 14)
+        case .crosshatch: CGSize(width: 8, height: 8)
+        case .rings: CGSize(width: 13, height: 13)
+        case .diagonalGrid: CGSize(width: 13, height: 13)
+        case .stipple: CGSize(width: 47, height: 47)
+        case .chevrons: CGSize(width: 11, height: 11)
+        case .triangles: CGSize(width: 12, height: 12)
+        case .plusSigns: CGSize(width: 11, height: 11)
+        case .brokenRings: CGSize(width: 12, height: 12)
+        }
     }
-    for stroke in drawing.strokes {
-        context.stroke(
-            stroke.path,
-            with: .color(color),
-            style: StrokeStyle(lineWidth: stroke.width, lineCap: .round, lineJoin: .miter)
-        )
+
+    private static func renderTile(_ pattern: BlockPattern, light: Bool) -> CGImage? {
+        let size = tileSize(for: pattern)
+        let pixelW = max(1, Int((size.width * scale).rounded()))
+        let pixelH = max(1, Int((size.height * scale).rounded()))
+        guard let ctx = CGContext(
+            data: nil,
+            width: pixelW,
+            height: pixelH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+
+        ctx.scaleBy(x: CGFloat(pixelW) / size.width, y: CGFloat(pixelH) / size.height)
+        ctx.translateBy(x: 0, y: size.height)
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.setShouldAntialias(true)
+        ctx.setAllowsAntialiasing(true)
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.miter)
+
+        let rgb: CGFloat = light ? 1.0 : 0.0
+        let alpha = CGFloat(BlockPattern.markOpacity)
+        ctx.setFillColor(red: rgb, green: rgb, blue: rgb, alpha: alpha)
+        ctx.setStrokeColor(red: rgb, green: rgb, blue: rgb, alpha: alpha)
+
+        let cx = size.width / 2
+        let cy = size.height / 2
+
+        switch pattern {
+        case .dots:
+            fillDisk(ctx, x: cx, y: cy, diameter: 2.4)
+        case .obliqueDashes:
+            strokeLine(ctx, x1: cx - 3.1, y1: cy - 3.1, x2: cx + 3.1, y2: cy + 3.1, width: 1.2)
+        case .horizontalDashes:
+            strokeLine(ctx, x1: cx - 3.3, y1: 3.75, x2: cx + 3.3, y2: 3.75, width: 1.2)
+            strokeLine(ctx, x1: cx - 3.3, y1: 11.25, x2: cx + 3.3, y2: 11.25, width: 1.2)
+        case .verticalDashes:
+            strokeLine(ctx, x1: 3.75, y1: cy - 3.3, x2: 3.75, y2: cy + 3.3, width: 1.2)
+            strokeLine(ctx, x1: 11.25, y1: cy - 3.3, x2: 11.25, y2: cy + 3.3, width: 1.2)
+        case .waves:
+            let wavelength: CGFloat = 13
+            let amplitude: CGFloat = 2.2
+            ctx.setLineWidth(1.05)
+            ctx.beginPath()
+            var x: CGFloat = -2
+            var first = true
+            while x <= wavelength + 2.01 {
+                let theta = (x / wavelength) * (2 * .pi)
+                let y = cy + sin(theta) * amplitude
+                if first {
+                    ctx.move(to: CGPoint(x: x, y: y))
+                    first = false
+                } else {
+                    ctx.addLine(to: CGPoint(x: x, y: y))
+                }
+                x += 0.5
+            }
+            ctx.strokePath()
+        case .squares:
+            let side: CGFloat = 5.4
+            ctx.setLineWidth(1.1)
+            ctx.stroke(CGRect(x: cx - side / 2, y: cy - side / 2, width: side, height: side))
+        case .bubbles:
+            strokeRing(ctx, x: cx, y: cy, diameter: 8.2, width: 1.15)
+        case .crosshatch:
+            let s = size.width
+            strokeLine(ctx, x1: -s, y1: 0, x2: s, y2: 2 * s, width: 0.8)
+            strokeLine(ctx, x1: 0, y1: 0, x2: s, y2: s, width: 0.8)
+            strokeLine(ctx, x1: 0, y1: -s, x2: 2 * s, y2: s, width: 0.8)
+            strokeLine(ctx, x1: s, y1: 0, x2: 0, y2: s, width: 0.8)
+            strokeLine(ctx, x1: 2 * s, y1: 0, x2: 0, y2: 2 * s, width: 0.8)
+            strokeLine(ctx, x1: s, y1: -s, x2: -s, y2: s, width: 0.8)
+        case .rings:
+            strokeRing(ctx, x: cx, y: cy, diameter: 7.2, width: 1.05)
+            strokeRing(ctx, x: cx, y: cy, diameter: 2.8, width: 0.95)
+        case .diagonalGrid:
+            let reach: CGFloat = 3.7
+            ctx.setLineWidth(1.1)
+            ctx.beginPath()
+            ctx.move(to: CGPoint(x: cx, y: cy - reach))
+            ctx.addLine(to: CGPoint(x: cx + reach, y: cy))
+            ctx.addLine(to: CGPoint(x: cx, y: cy + reach))
+            ctx.addLine(to: CGPoint(x: cx - reach, y: cy))
+            ctx.closePath()
+            ctx.strokePath()
+        case .stipple:
+            let step: CGFloat = 4.7
+            let cells = 10
+            for row in 0..<cells {
+                for column in 0..<cells {
+                    var mix = UInt32(bitPattern: Int32(truncatingIfNeeded: column &* 1_664_525 &+ row &* 2_265_843 &+ 1_013_904_223))
+                    mix ^= mix >> 16
+                    mix = mix &* 2_246_822_519
+                    if mix % 5 == 0 { continue }
+                    let jx = CGFloat(Int(mix % 5)) - 2
+                    let jy = CGFloat(Int((mix >> 8) % 5)) - 2
+                    let diameter: CGFloat = mix % 3 == 0 ? 0.95 : 1.35
+                    let px = (CGFloat(column) + 0.5) * step + jx * 0.55
+                    let py = (CGFloat(row) + 0.5) * step + jy * 0.55
+                    fillDisk(ctx, x: px, y: py, diameter: diameter)
+                }
+            }
+        case .chevrons:
+            let arm: CGFloat = 3.3
+            ctx.setLineWidth(1.2)
+            ctx.beginPath()
+            ctx.move(to: CGPoint(x: cx - arm * 0.45, y: cy - arm))
+            ctx.addLine(to: CGPoint(x: cx + arm * 0.72, y: cy))
+            ctx.addLine(to: CGPoint(x: cx - arm * 0.45, y: cy + arm))
+            ctx.strokePath()
+        case .triangles:
+            let height: CGFloat = 4.2
+            ctx.setLineWidth(1.1)
+            ctx.beginPath()
+            ctx.move(to: CGPoint(x: cx, y: cy - height * 0.72))
+            ctx.addLine(to: CGPoint(x: cx + height * 0.9, y: cy + height * 0.58))
+            ctx.addLine(to: CGPoint(x: cx - height * 0.9, y: cy + height * 0.58))
+            ctx.closePath()
+            ctx.strokePath()
+        case .plusSigns:
+            let arm: CGFloat = 2.8
+            strokeLine(ctx, x1: cx - arm, y1: cy, x2: cx + arm, y2: cy, width: 1.2)
+            strokeLine(ctx, x1: cx, y1: cy - arm, x2: cx, y2: cy + arm, width: 1.2)
+        case .brokenRings:
+            ctx.setLineWidth(1.2)
+            ctx.beginPath()
+            ctx.addArc(
+                center: CGPoint(x: cx, y: cy),
+                radius: 3.4,
+                startAngle: .pi * 0.35,
+                endAngle: .pi * 1.7,
+                clockwise: false
+            )
+            ctx.strokePath()
+        }
+
+        return ctx.makeImage()
+    }
+
+    private static func fillDisk(_ ctx: CGContext, x: CGFloat, y: CGFloat, diameter: CGFloat) {
+        ctx.fillEllipse(in: CGRect(x: x - diameter / 2, y: y - diameter / 2, width: diameter, height: diameter))
+    }
+
+    private static func strokeRing(_ ctx: CGContext, x: CGFloat, y: CGFloat, diameter: CGFloat, width: CGFloat) {
+        ctx.setLineWidth(width)
+        ctx.strokeEllipse(in: CGRect(x: x - diameter / 2, y: y - diameter / 2, width: diameter, height: diameter))
+    }
+
+    private static func strokeLine(_ ctx: CGContext, x1: CGFloat, y1: CGFloat, x2: CGFloat, y2: CGFloat, width: CGFloat) {
+        ctx.setLineWidth(width)
+        ctx.beginPath()
+        ctx.move(to: CGPoint(x: x1, y: y1))
+        ctx.addLine(to: CGPoint(x: x2, y: y2))
+        ctx.strokePath()
     }
 }
 
@@ -1010,9 +1135,6 @@ private struct PlacedBlock {
     var rect: CGRect
     var tone: BlockTone
     var measure: LabelMeasure?
-    /// Mask geometry for `preparedRect`. A zoom moves `rect`, so it is drawn through a transform.
-    var prepared: MarkDrawing?
-    var preparedRect: CGRect
 }
 
 @MainActor

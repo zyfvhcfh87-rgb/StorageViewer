@@ -12,9 +12,10 @@ struct LargestListView: View {
     var onToggle: (FileNode) -> Void
 
     @State private var cache = RowCache()
+    @State private var filterLimit = 2_000
 
     var body: some View {
-        let computed = cache.rows(root: root, revision: revision, expanded: expanded, filter: filter)
+        let computed = cache.rows(root: root, revision: revision, expanded: expanded, filter: filter, rowLimit: filterLimit)
         let rootSize = root.byteSize
 
         VStack(spacing: 0) {
@@ -49,6 +50,18 @@ struct LargestListView: View {
                                 rowView(row, rootSize: rootSize, autoExpanded: computed.autoExpanded)
                                     .id(row.id)
                             }
+                            if computed.hasMore {
+                                HStack(spacing: 8) {
+                                    Text("Showing largest \(ByteFormat.count(computed.rows.count)) matches")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(Theme.secondary)
+                                    Spacer()
+                                    Button("Show more") { filterLimit += 3_000 }
+                                        .buttonStyle(QuietButtonStyle())
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                            }
                         }
                         .padding(.bottom, 8)
                     }
@@ -60,6 +73,9 @@ struct LargestListView: View {
                     }
                 }
             }
+        }
+        .onChange(of: filter) { _, _ in
+            filterLimit = 2_000
         }
         .accessibilityIdentifier("largest-list")
     }
@@ -223,6 +239,7 @@ private final class RowCache {
         var revision: Int
         var expanded: Set<UUID>
         var filter: String
+        var rowLimit: Int
     }
 
     struct Snapshot {
@@ -230,32 +247,53 @@ private final class RowCache {
         var matchedTopLevel: Int
         var isFiltered: Bool
         var autoExpanded: Set<UUID>
+        var hasMore: Bool
     }
 
     private var key: Key?
-    private var snapshot = Snapshot(rows: [], matchedTopLevel: 0, isFiltered: false, autoExpanded: [])
+    private var snapshot = Snapshot(rows: [], matchedTopLevel: 0, isFiltered: false, autoExpanded: [], hasMore: false)
 
-    func rows(root: FileNode, revision: Int, expanded: Set<UUID>, filter: String) -> Snapshot {
+    func rows(root: FileNode, revision: Int, expanded: Set<UUID>, filter: String, rowLimit: Int) -> Snapshot {
         let trimmed = filter.trimmingCharacters(in: .whitespacesAndNewlines)
-        let nextKey = Key(rootID: root.id, revision: revision, expanded: expanded, filter: trimmed)
+        let isFiltered = !trimmed.isEmpty
+        let nextKey = Key(
+            rootID: root.id,
+            revision: revision,
+            expanded: isFiltered ? [] : expanded,
+            filter: trimmed,
+            rowLimit: isFiltered ? rowLimit : 0
+        )
         if nextKey == key { return snapshot }
 
-        let isFiltered = !trimmed.isEmpty
-        let listed = NameFilter.listedRows(
-            children: root.children,
-            expanded: expanded,
-            query: trimmed,
-            parentSize: root.byteSize
-        )
+        let listed: [NameFilter.Row]
+        var matchedTopLevel = 0
+        var hasMore = false
+        if isFiltered {
+            let result = NameFilter.search(
+                children: root.children,
+                query: trimmed,
+                parentSize: root.byteSize,
+                rowLimit: rowLimit
+            )
+            listed = result.rows
+            matchedTopLevel = result.matchedTopCount
+            hasMore = result.hasMore
+        } else {
+            listed = NameFilter.listedRows(
+                children: root.children,
+                expanded: expanded,
+                query: "",
+                parentSize: root.byteSize
+            )
+        }
 
         var display: [TreeRow] = []
         display.reserveCapacity(listed.count)
-        var matchedTopLevel = 0
         var autoExpanded: Set<UUID> = []
 
         for index in listed.indices {
             let row = listed[index]
-            if row.depth == 0 {
+            if !isFiltered && row.depth == 0 {
                 matchedTopLevel += 1
             }
             display.append(TreeRow(kind: .node(row.node), depth: row.depth, parentSize: row.parentSize))
@@ -273,7 +311,8 @@ private final class RowCache {
             rows: display,
             matchedTopLevel: matchedTopLevel,
             isFiltered: isFiltered,
-            autoExpanded: autoExpanded
+            autoExpanded: autoExpanded,
+            hasMore: hasMore
         )
         return snapshot
     }
