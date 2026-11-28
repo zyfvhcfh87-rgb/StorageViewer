@@ -197,11 +197,13 @@ final class ScannerTests: XCTestCase {
         XCTAssertEqual(mixed, node.byteSize, node.name, file: file, line: line)
         if node.isDirectory {
             XCTAssertEqual(node.children.reduce(0) { $0 + $1.byteSize }, node.byteSize, node.name, file: file, line: line)
+            XCTAssertEqual(node.children.reduce(0) { $0 + $1.fileCount }, node.fileCount, node.name, file: file, line: line)
             for child in node.children {
                 XCTAssertTrue(child.parent === node, node.name, file: file, line: line)
                 assertConsistent(child, file: file, line: line)
             }
         } else {
+            XCTAssertEqual(node.fileCount, 1, node.name, file: file, line: line)
             XCTAssertTrue(node.children.isEmpty, file: file, line: line)
         }
     }

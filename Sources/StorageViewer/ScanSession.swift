@@ -1,9 +1,10 @@
 import AppKit
 import Observation
+import os
 import StorageViewerCore
 import SwiftUI
 
-struct StartPoint: Identifiable, Equatable {
+struct StartPoint: Identifiable, Equatable, Sendable {
     var id: String
     var title: String
     var url: URL
@@ -12,6 +13,9 @@ struct StartPoint: Identifiable, Equatable {
 @MainActor
 @Observable
 final class ScanSession {
+    static let defaultFilterRowLimit = 2_000
+    static let filterRowStep = 3_000
+
     var phase: Phase = .empty
     var root: FileNode?
     var rootURL: URL?
@@ -22,8 +26,16 @@ final class ScanSession {
     var navigation: [UUID] = []
     var expanded: Set<UUID> = []
     var selection: UUID?
+    private(set) var selectedNode: FileNode?
     var hoveredID: UUID?
-    var filter = ""
+    var filter = "" {
+        didSet {
+            if filter != oldValue {
+                filterRowLimit = Self.defaultFilterRowLimit
+                scheduleFilterUpdate(debounced: true)
+            }
+        }
+    }
     var listScrollToken = 0
     var focusFilterTick = 0
     var startPoints: [StartPoint] = []
@@ -31,8 +43,21 @@ final class ScanSession {
     var treeRevision = 0
     var renameTarget: FileNode?
     var treeError: String?
+    var busyMessage: String?
+
+    private(set) var cachedChain: [FileNode] = []
+    private(set) var listRows: [ListDisplayRow] = []
+    private(set) var listHeaderCountText = "0"
+    private(set) var filterBrightIDs: Set<UUID>?
+    private(set) var filterHasMore = false
+    private(set) var isFiltering = false
 
     private var readyFile: String?
+    private var filterRowLimit = ScanSession.defaultFilterRowLimit
+    private var filterGeneration = 0
+    private var filterTask: Task<Void, Never>?
+    private var filterCancelFlag = CancellationFlag()
+    private var activeEditCount = 0
 
     var canGoBack: Bool { history.canGoBack }
     var canGoForward: Bool { history.canGoForward }
@@ -52,24 +77,19 @@ final class ScanSession {
     }
 
     init() {
-        startPoints = Self.makeStartPoints()
+        startPoints = [
+            StartPoint(
+                id: "home",
+                title: "Home",
+                url: FileManager.default.homeDirectoryForCurrentUser
+            )
+        ]
+        refreshStartPoints()
     }
 
-    var canGoUp: Bool { chain.count > 1 }
-
-    var chain: [FileNode] {
-        guard let root else { return [] }
-        var nodes = [root]
-        var current = root
-        for id in navigation.dropFirst() {
-            guard let next = current.children.first(where: { $0.id == id }) else { break }
-            nodes.append(next)
-            current = next
-        }
-        return nodes
-    }
-
-    var current: FileNode? { chain.last }
+    var canGoUp: Bool { cachedChain.count > 1 }
+    var chain: [FileNode] { cachedChain }
+    var current: FileNode? { cachedChain.last }
 
     var statusLine: String {
         var parts = ["\(ByteFormat.count(filesSeen)) files", ByteFormat.bytes(bytesCounted)]
@@ -109,28 +129,49 @@ final class ScanSession {
 
     func startScan(_ url: URL) {
         cancelFlag.cancel()
+        filterTask?.cancel()
+        filterTask = nil
+        filterCancelFlag.cancel()
+
         let flag = CancellationFlag()
         cancelFlag = flag
         generation += 1
         let generation = generation
         let displayName = Self.displayName(for: url)
 
+        // Release the old million-node tree on a background thread so starting a scan never stutters the UI.
+        let oldRoot = root
         phase = .scanning
         root = nil
+        cachedChain = []
+        listRows = []
+        listHeaderCountText = "0"
+        filterBrightIDs = nil
+        filterHasMore = false
+        isFiltering = false
         rootURL = url
         rootTitle = displayName
         navigation = []
         expanded = []
         selection = nil
+        selectedNode = nil
         hoveredID = nil
         hoveredNode = nil
         copiedNode = nil
         renameTarget = nil
+        busyMessage = nil
+        activeEditCount = 0
         filesSeen = 0
         bytesCounted = 0
         skippedCount = 0
         history.clear()
-        startPoints = Self.makeStartPoints()
+
+        if let oldRoot {
+            DispatchQueue.global(qos: .utility).async {
+                _ = oldRoot
+            }
+        }
+        refreshStartPoints()
 
         let pipe = ProgressPipe { [weak self] progress in
             guard let self, self.generation == generation else { return }
@@ -171,38 +212,48 @@ final class ScanSession {
     }
 
     func goUp() {
-        let nodes = chain
+        let nodes = cachedChain
         guard nodes.count > 1 else { return }
         let previous = navigation
         withAnimation(Self.browse) {
             if let leaving = nodes.last {
                 expanded.remove(leaving.id)
             }
-            navigation = nodes.dropLast().map(\.id)
+            let nextChain = Array(nodes.dropLast())
+            cachedChain = nextChain
+            navigation = nextChain.map(\.id)
             selection = nil
+            selectedNode = nil
             hoveredID = nil
+            hoveredNode = nil
             noteNavigation(from: previous)
         }
+        rebuildUnfilteredRowsIfNeeded()
     }
 
     func reveal(index: Int) {
-        let nodes = chain
+        let nodes = cachedChain
         guard index >= 0, index < nodes.count else { return }
         let previous = navigation
         withAnimation(Self.browse) {
             for node in nodes.dropFirst(index + 1) {
                 expanded.remove(node.id)
             }
-            navigation = nodes.prefix(index + 1).map(\.id)
+            let nextChain = Array(nodes.prefix(index + 1))
+            cachedChain = nextChain
+            navigation = nextChain.map(\.id)
             selection = nil
+            selectedNode = nil
             hoveredID = nil
+            hoveredNode = nil
             noteNavigation(from: previous)
         }
+        rebuildUnfilteredRowsIfNeeded()
     }
 
     func zoom(_ node: FileNode) {
         guard node.isDirectory else {
-            selectFromMap(node.id)
+            selectFromMap(node)
             return
         }
         let path = node.pathFromRoot()
@@ -211,13 +262,16 @@ final class ScanSession {
             for folder in path where folder.isDirectory {
                 expanded.insert(folder.id)
             }
+            cachedChain = path
             navigation = path.map(\.id)
             selection = node.id
+            selectedNode = node
             hoveredID = nil
             hoveredNode = nil
             listScrollToken += 1
             noteNavigation(from: previous)
         }
+        rebuildUnfilteredRowsIfNeeded()
     }
 
     func toggleDisclosure(_ node: FileNode) {
@@ -227,35 +281,51 @@ final class ScanSession {
             if expanded.contains(node.id) {
                 expanded.remove(node.id)
                 if currentIsInside(node.id), let parent = node.parent {
-                    navigation = parent.pathFromRoot().map(\.id)
+                    let parentPath = parent.pathFromRoot()
+                    cachedChain = parentPath
+                    navigation = parentPath.map(\.id)
                 }
             } else {
                 let path = node.pathFromRoot()
                 for folder in path where folder.isDirectory {
                     expanded.insert(folder.id)
                 }
+                cachedChain = path
                 navigation = path.map(\.id)
                 selection = node.id
+                selectedNode = node
                 listScrollToken += 1
             }
             hoveredID = nil
             hoveredNode = nil
             noteNavigation(from: previous)
         }
+        rebuildUnfilteredRowsIfNeeded()
     }
 
-    func selectFromList(_ id: UUID) {
-        selection = id
+    func selectFromList(_ node: FileNode) {
+        if selection != node.id {
+            selection = node.id
+            selectedNode = node
+        }
     }
 
-    func selectFromMap(_ id: UUID) {
-        selection = id
+    func selectFromMap(_ node: FileNode) {
+        selection = node.id
+        selectedNode = node
         listScrollToken += 1
     }
 
     func hover(_ node: FileNode?) {
-        hoveredID = node?.id
+        let nextID = node?.id
+        guard hoveredID != nextID else { return }
+        hoveredID = nextID
         hoveredNode = node
+    }
+
+    func showMoreFilterResults() {
+        filterRowLimit += Self.filterRowStep
+        scheduleFilterUpdate(debounced: false)
     }
 
     func canPaste(onto node: FileNode) -> Bool {
@@ -293,16 +363,48 @@ final class ScanSession {
 
     func paste(onto node: FileNode) {
         guard let copiedNode else { return }
-        perform {
-            let created = try TreeEditor.paste(copiedNode, onto: node, rootURL: try requireRootURL())
-            revealCreated(created)
+        do {
+            let (request, destination) = try TreeEditor.preparePaste(copiedNode, onto: node, rootURL: try requireRootURL())
+            runBackgroundCopy(request, into: destination, label: copiedNode.name)
+        } catch {
+            treeError = error.localizedDescription
         }
     }
 
     func duplicate(_ node: FileNode) {
-        perform {
-            let created = try TreeEditor.duplicate(node, rootURL: try requireRootURL())
-            revealCreated(created)
+        do {
+            let (request, parent) = try TreeEditor.prepareDuplicate(node, rootURL: try requireRootURL())
+            runBackgroundCopy(request, into: parent, label: node.name)
+        } catch {
+            treeError = error.localizedDescription
+        }
+    }
+
+    private func runBackgroundCopy(_ request: TreeEditor.CopyRequest, into folder: FileNode, label: String) {
+        let activeGeneration = generation
+        activeEditCount += 1
+        busyMessage = "Copying “\(label)”…"
+        Task {
+            do {
+                let created = try await Task.detached(priority: .userInitiated) {
+                    try TreeEditor.performCopyOnDisk(request)
+                }.value
+                guard self.generation == activeGeneration else { return }
+                self.finishBusyEdit()
+                TreeEditor.attachCopiedNode(created, to: folder)
+                self.revealCreated(created)
+            } catch {
+                guard self.generation == activeGeneration else { return }
+                self.finishBusyEdit()
+                self.treeError = error.localizedDescription
+            }
+        }
+    }
+
+    private func finishBusyEdit() {
+        activeEditCount = max(0, activeEditCount - 1)
+        if activeEditCount == 0 {
+            busyMessage = nil
         }
     }
 
@@ -314,26 +416,60 @@ final class ScanSession {
         alert.addButton(withTitle: "Move to Trash")
         alert.addButton(withTitle: "Cancel")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        let zoomedInside = chain.contains { $0.id == node.id }
-        let fallback = node.parent?.pathFromRoot().map(\.id) ?? []
+
+        let request: TreeEditor.TrashRequest
+        do {
+            request = try TreeEditor.prepareTrash(node, rootURL: try requireRootURL())
+        } catch {
+            treeError = error.localizedDescription
+            return
+        }
+
+        let zoomedInside = cachedChain.contains { $0.id == node.id }
+        let fallbackPath = node.parent?.pathFromRoot() ?? []
         let dropCopy = copiedNode.map { node.contains($0) } ?? false
         let previous = navigation
-        perform {
-            try TreeEditor.trash(node, rootURL: try requireRootURL())
-            if dropCopy { copiedNode = nil }
-            if zoomedInside, let root {
-                navigation = fallback.isEmpty ? [root.id] : fallback
+        let activeGeneration = generation
+        activeEditCount += 1
+        busyMessage = "Moving “\(node.name)” to Trash…"
+
+        Task {
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    try TreeEditor.performTrashOnDisk(request)
+                }.value
+                guard self.generation == activeGeneration else { return }
+                self.finishBusyEdit()
+                TreeEditor.detachTrashedNode(node)
+                if dropCopy { self.copiedNode = nil }
+                if zoomedInside, let root = self.root {
+                    let nextChain = fallbackPath.isEmpty ? [root] : fallbackPath
+                    self.cachedChain = nextChain
+                    self.navigation = nextChain.map(\.id)
+                }
+                self.expanded.remove(node.id)
+                if self.selection == node.id {
+                    self.selection = nil
+                    self.selectedNode = nil
+                }
+                if self.hoveredID == node.id {
+                    self.hoveredID = nil
+                    self.hoveredNode = nil
+                }
+                self.refreshTree()
+                self.noteNavigation(from: previous)
+            } catch {
+                guard self.generation == activeGeneration else { return }
+                self.finishBusyEdit()
+                self.treeError = error.localizedDescription
             }
-            expanded.remove(node.id)
-            if selection == node.id { selection = nil }
-            refreshTree()
-            noteNavigation(from: previous)
         }
     }
 
     private func revealCreated(_ node: FileNode) {
         if let parent = node.parent { expanded.insert(parent.id) }
         selection = node.id
+        selectedNode = node
         listScrollToken += 1
         refreshTree()
     }
@@ -341,13 +477,10 @@ final class ScanSession {
     private func refreshTree() {
         guard let root else { return }
         bytesCounted = root.byteSize
-        filesSeen = countFiles(root)
+        filesSeen = root.fileCount
         treeRevision += 1
-    }
-
-    private func countFiles(_ node: FileNode) -> Int {
-        if !node.isDirectory { return 1 }
-        return node.children.reduce(0) { $0 + countFiles($1) }
+        rebuildChain()
+        scheduleFilterUpdate(debounced: false)
     }
 
     private func requireRootURL() throws -> URL {
@@ -366,6 +499,9 @@ final class ScanSession {
     private weak var hoveredNode: FileNode?
 
     var footerText: String {
+        if let busyMessage {
+            return busyMessage
+        }
         if let node = hoveredNode {
             let kind = node.isDirectory ? "folder" : node.category.rawValue
             return "\(node.name)  ·  \(ByteFormat.bytes(node.byteSize))  ·  \(kind)"
@@ -382,12 +518,15 @@ final class ScanSession {
         skippedCount = outcome.skippedCount
         root = outcome.root
         if let root {
+            cachedChain = [root]
             navigation = [root.id]
         } else {
+            cachedChain = []
             navigation = []
         }
         expanded = []
         selection = nil
+        selectedNode = nil
         hoveredID = nil
         hoveredNode = nil
         if root != nil {
@@ -404,7 +543,118 @@ final class ScanSession {
         } else {
             phase = .ready
         }
+        scheduleFilterUpdate(debounced: false)
         writeReadyFile(outcome)
+    }
+
+    private func rebuildChain() {
+        guard let root else {
+            cachedChain = []
+            return
+        }
+        var nodes = [root]
+        var cursor = root
+        for id in navigation.dropFirst() {
+            guard let next = cursor.children.first(where: { $0.id == id }) else { break }
+            nodes.append(next)
+            cursor = next
+        }
+        cachedChain = nodes
+    }
+
+    private func rebuildUnfilteredRowsIfNeeded() {
+        let trimmed = filter.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.isEmpty else { return }
+        rebuildExpandedListRows()
+    }
+
+    private func rebuildExpandedListRows() {
+        guard let root else {
+            listRows = []
+            listHeaderCountText = "0"
+            return
+        }
+        let listed = NameFilter.expandedRows(
+            children: root.children,
+            expanded: expanded,
+            parentSize: root.byteSize
+        )
+        var display: [ListDisplayRow] = []
+        display.reserveCapacity(listed.count)
+        for row in listed {
+            display.append(ListDisplayRow(kind: .node(row.node), depth: row.depth, parentSize: row.parentSize))
+            if row.node.isDirectory, row.node.children.isEmpty, expanded.contains(row.node.id) {
+                display.append(ListDisplayRow(kind: .empty(row.node.id), depth: row.depth + 1, parentSize: row.node.byteSize))
+            }
+        }
+        listRows = display
+        listHeaderCountText = "\(root.children.count)"
+        filterBrightIDs = nil
+        filterHasMore = false
+        isFiltering = false
+    }
+
+    private func scheduleFilterUpdate(debounced: Bool) {
+        filterTask?.cancel()
+        filterTask = nil
+        filterCancelFlag.cancel()
+
+        guard let root else {
+            listRows = []
+            listHeaderCountText = "0"
+            filterBrightIDs = nil
+            filterHasMore = false
+            isFiltering = false
+            return
+        }
+
+        let trimmed = filter.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            rebuildExpandedListRows()
+            return
+        }
+
+        filterGeneration += 1
+        let gen = filterGeneration
+        let rev = treeRevision
+        let limit = filterRowLimit
+        let cancelFlag = CancellationFlag()
+        filterCancelFlag = cancelFlag
+        isFiltering = true
+
+        filterTask = Task { @MainActor in
+            if debounced {
+                try? await Task.sleep(for: .milliseconds(150))
+            }
+            guard !Task.isCancelled, self.filterGeneration == gen else { return }
+
+            let result = await Task.detached(priority: .userInitiated) {
+                NameFilter.search(
+                    children: root.children,
+                    query: trimmed,
+                    parentSize: root.byteSize,
+                    rowLimit: limit,
+                    isCancelled: { cancelFlag.isCancelled }
+                )
+            }.value
+
+            guard !Task.isCancelled,
+                  !cancelFlag.isCancelled,
+                  self.filterGeneration == gen,
+                  self.treeRevision == rev,
+                  self.root === root else { return }
+
+            var display: [ListDisplayRow] = []
+            display.reserveCapacity(result.rows.count)
+            for row in result.rows {
+                display.append(ListDisplayRow(kind: .node(row.node), depth: row.depth, parentSize: row.parentSize))
+            }
+            self.listRows = display
+            self.listHeaderCountText = "\(result.matchedTopCount) of \(root.children.count)"
+            self.filterBrightIDs = result.brightIDs
+            self.filterHasMore = result.hasMore
+            self.isFiltering = false
+        }
     }
 
     private func writeReadyFile(_ outcome: ScanOutcome) {
@@ -456,8 +706,29 @@ final class ScanSession {
             selection = place.selection
             hoveredID = nil
             hoveredNode = nil
+            rebuildChain()
+            selectedNode = resolveNode(for: place.selection)
             listScrollToken += 1
         }
+        rebuildUnfilteredRowsIfNeeded()
+    }
+
+    private func resolveNode(for id: UUID?) -> FileNode? {
+        guard let id, let root else { return nil }
+        if let active = cachedChain.last, active.id == id { return active }
+        if let active = cachedChain.last, let child = active.children.first(where: { $0.id == id }) {
+            return child
+        }
+        if root.id == id { return root }
+        return findNode(id, under: root)
+    }
+
+    private func findNode(_ id: UUID, under node: FileNode) -> FileNode? {
+        if node.id == id { return node }
+        for child in node.children {
+            if let found = findNode(id, under: child) { return found }
+        }
+        return nil
     }
 
     private func currentIsInside(_ id: UUID) -> Bool {
@@ -479,6 +750,17 @@ final class ScanSession {
         return args[index + 1]
     }
 
+    private func refreshStartPoints() {
+        Task {
+            let loaded = await Task.detached(priority: .utility) {
+                Self.makeStartPoints()
+            }.value
+            if self.startPoints != loaded {
+                self.startPoints = loaded
+            }
+        }
+    }
+
     private static func displayName(for url: URL) -> String {
         let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL
         if url.standardizedFileURL.path == home.path { return "Home" }
@@ -493,7 +775,7 @@ final class ScanSession {
         return (try? url.resourceValues(forKeys: [.volumeNameKey]).volumeName) ?? "Volume"
     }
 
-    private static func makeStartPoints() -> [StartPoint] {
+    nonisolated private static func makeStartPoints() -> [StartPoint] {
         var points = [
             StartPoint(
                 id: "home",
@@ -515,19 +797,14 @@ final class ScanSession {
 }
 
 private final class CancellationFlag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value = false
+    private let state = OSAllocatedUnfairLock(initialState: false)
 
     func cancel() {
-        lock.lock()
-        value = true
-        lock.unlock()
+        state.withLock { $0 = true }
     }
 
     var isCancelled: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return value
+        state.withLock { $0 }
     }
 }
 

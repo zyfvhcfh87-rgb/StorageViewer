@@ -1,33 +1,53 @@
 import StorageViewerCore
 import SwiftUI
 
+enum ListRowID: Hashable {
+    case node(UUID)
+    case empty(UUID)
+}
+
+struct ListDisplayRow: Identifiable {
+    enum Kind {
+        case node(FileNode)
+        case empty(UUID)
+    }
+
+    var kind: Kind
+    var depth: Int
+    var parentSize: Int64
+
+    var id: ListRowID {
+        switch kind {
+        case .node(let node): .node(node.id)
+        case .empty(let parent): .empty(parent)
+        }
+    }
+}
+
 struct LargestListView: View {
-    var root: FileNode
+    var rows: [ListDisplayRow]
+    var headerCountText: String
+    var isEmptyFolder: Bool
     var expanded: Set<UUID>
     var rootSize: Int64
-    var filter: String
     var selection: UUID?
     var scrollToken: Int
-    var revision: Int
-    var onSelect: (UUID) -> Void
+    var hasMore: Bool
+    var isFiltering: Bool
+    var onSelect: (FileNode) -> Void
     var onToggle: (FileNode) -> Void
-
-    @State private var hovered: UUID?
+    var onShowMore: () -> Void
 
     var body: some View {
-        let _ = revision
-        let listed = NameFilter.listedRows(
-            children: root.children,
-            expanded: expanded,
-            query: filter,
-            parentSize: root.byteSize
-        )
-        let rows = displayRows(listed)
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Text("Contents")
                 Spacer()
-                Text(headerCount(listed))
+                if isFiltering {
+                    Text("Filtering…")
+                } else {
+                    Text(headerCountText)
+                }
             }
             .font(.system(size: 11))
             .foregroundStyle(Theme.secondary)
@@ -43,7 +63,7 @@ struct LargestListView: View {
             Rectangle().fill(Theme.border).frame(height: 1)
 
             if rows.isEmpty {
-                Text(root.children.isEmpty ? "This folder is empty." : "No matching names.")
+                Text(isEmptyFolder ? "This folder is empty." : (isFiltering ? "Searching…" : "No matching names."))
                     .font(.system(size: 12))
                     .foregroundStyle(Theme.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -55,43 +75,31 @@ struct LargestListView: View {
                                 rowView(row)
                                     .id(row.id)
                             }
+                            if hasMore {
+                                HStack(spacing: 8) {
+                                    Text("Showing largest \(ByteFormat.count(rows.count)) matches")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(Theme.secondary)
+                                    Spacer()
+                                    Button("Show more") { onShowMore() }
+                                        .buttonStyle(QuietButtonStyle())
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                            }
                         }
                         .padding(.bottom, 8)
                     }
                     .onChange(of: scrollToken) { _, _ in
                         guard let selection else { return }
                         withAnimation(.easeOut(duration: 0.22)) {
-                            proxy.scrollTo(selection.uuidString, anchor: .top)
+                            proxy.scrollTo(ListRowID.node(selection), anchor: .top)
                         }
                     }
                 }
             }
         }
         .accessibilityIdentifier("largest-list")
-    }
-
-    private func headerCount(_ listed: [NameFilter.Row]) -> String {
-        let total = root.children.count
-        if filterIsEmpty {
-            return "\(total)"
-        }
-        let matched = listed.filter { $0.depth == 0 }.count
-        return "\(matched) of \(total)"
-    }
-
-    private func displayRows(_ listed: [NameFilter.Row]) -> [TreeRow] {
-        var rows: [TreeRow] = []
-        for row in listed {
-            rows.append(TreeRow(kind: .node(row.node), depth: row.depth, parentSize: row.parentSize))
-            if filterIsEmpty, row.node.isDirectory, row.node.children.isEmpty, expanded.contains(row.node.id) {
-                rows.append(TreeRow(kind: .empty(row.node.id), depth: row.depth + 1, parentSize: row.node.byteSize))
-            }
-        }
-        return rows
-    }
-
-    private var filterIsEmpty: Bool {
-        filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private var header: some View {
@@ -113,7 +121,7 @@ struct LargestListView: View {
     }
 
     @ViewBuilder
-    private func rowView(_ row: TreeRow) -> some View {
+    private func rowView(_ row: ListDisplayRow) -> some View {
         switch row.kind {
         case .empty:
             Text("Empty")
@@ -123,14 +131,38 @@ struct LargestListView: View {
                 .padding(.leading, 28 + CGFloat(row.depth) * 14)
                 .frame(height: 26)
         case .node(let node):
-            nodeRow(node, depth: row.depth, parentSize: row.parentSize)
+            FileRowView(
+                node: node,
+                depth: row.depth,
+                parentSize: row.parentSize,
+                rootSize: rootSize,
+                selected: selection == node.id,
+                isOpen: node.isDirectory && expanded.contains(node.id),
+                onSelect: onSelect,
+                onToggle: onToggle
+            )
         }
     }
+}
 
-    private func nodeRow(_ node: FileNode, depth: Int, parentSize: Int64) -> some View {
-        let selected = selection == node.id
-        let isOpen = expanded.contains(node.id)
-        return HStack(spacing: 6) {
+/// Isolated row view so hovering one row only updates that row, never rebuilding the list.
+private struct FileRowView: View {
+    var node: FileNode
+    var depth: Int
+    var parentSize: Int64
+    var rootSize: Int64
+    var selected: Bool
+    var isOpen: Bool
+    var onSelect: (FileNode) -> Void
+    var onToggle: (FileNode) -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        let sizeText = ByteFormat.bytes(node.byteSize)
+        let folderShare = ByteFormat.percent(node.byteSize, of: parentSize)
+        let rootShare = ByteFormat.percent(node.byteSize, of: rootSize)
+        HStack(spacing: 6) {
             Color.clear.frame(width: CGFloat(depth) * 14)
             Circle()
                 .fill(selected ? Theme.onSelection : Theme.color(for: node.category))
@@ -158,17 +190,17 @@ struct LargestListView: View {
             } else {
                 Color.clear.frame(width: 18, height: 22)
             }
-            Text(ByteFormat.bytes(node.byteSize))
+            Text(sizeText)
                 .font(.system(size: 12))
                 .foregroundStyle(selected ? Theme.onSelection : Theme.text)
                 .monospacedDigit()
                 .frame(width: 72, alignment: .trailing)
-            Text(ByteFormat.percent(node.byteSize, of: parentSize))
+            Text(folderShare)
                 .font(.system(size: 12))
                 .foregroundStyle(selected ? Theme.onSelection : Theme.secondary)
                 .monospacedDigit()
                 .frame(width: 58, alignment: .trailing)
-            Text(ByteFormat.percent(node.byteSize, of: rootSize))
+            Text(rootShare)
                 .font(.system(size: 12))
                 .foregroundStyle(selected ? Theme.onSelection : Theme.secondary)
                 .monospacedDigit()
@@ -177,38 +209,18 @@ struct LargestListView: View {
         .padding(.leading, 10)
         .padding(.trailing, 10)
         .frame(height: 26)
-        .background(selected ? Theme.selection : (hovered == node.id ? Color.white.opacity(0.04) : Color.clear))
+        .background(selected ? Theme.selection : (isHovered ? Color.white.opacity(0.04) : Color.clear))
         .contentShape(Rectangle())
         .onHover { inside in
-            hovered = inside ? node.id : (hovered == node.id ? nil : hovered)
+            if isHovered != inside { isHovered = inside }
         }
         .background {
             Color.clear
                 .contentShape(Rectangle())
-                .onTapGesture { onSelect(node.id) }
+                .onTapGesture { onSelect(node) }
         }
         .contextMenu { ItemMenu(node: node) }
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("\(node.name), \(ByteFormat.bytes(node.byteSize)), \(ByteFormat.percent(node.byteSize, of: parentSize)) of folder, \(ByteFormat.percent(node.byteSize, of: rootSize)) of root")
-    }
-}
-
-private struct TreeRow: Identifiable {
-    enum Kind {
-        case node(FileNode)
-        case empty(UUID)
-    }
-
-    var kind: Kind
-    var depth: Int
-    var parentSize: Int64
-
-    var id: String {
-        switch kind {
-        case .node(let node):
-            return node.id.uuidString
-        case .empty(let parent):
-            return "empty-\(parent.uuidString)"
-        }
+        .accessibilityLabel("\(node.name), \(sizeText), \(folderShare) of folder, \(rootShare) of root")
     }
 }

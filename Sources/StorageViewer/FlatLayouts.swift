@@ -47,10 +47,8 @@ struct CossArrangement<Map: View, List: View>: View {
     @ViewBuilder var map: () -> Map
     @ViewBuilder var list: () -> List
 
-    @State private var selectedNode: FileNode?
-
     var body: some View {
-        let facts = facts
+        let facts = makeFacts()
         Group {
             switch layout {
             case .foundation:
@@ -65,48 +63,21 @@ struct CossArrangement<Map: View, List: View>: View {
         }
         .accessibilityIdentifier("flat-layout")
         .accessibilityValue(layout.rawValue)
-        .onAppear(perform: resolveSelection)
-        .onChange(of: session.selection) { _, _ in resolveSelection() }
-        .onChange(of: session.treeRevision) { _, _ in resolveSelection() }
-        .onChange(of: session.root?.id) { _, _ in resolveSelection() }
-        .onChange(of: session.navigation.count) { _, _ in resolveSelection() }
     }
 
-    private var facts: CossFacts {
+    private func makeFacts() -> CossFacts {
+        let _ = session.treeRevision
         guard let current = session.current, let root = session.root else {
             return .empty
         }
         return CossFacts(
             current: current,
             root: root,
-            selected: selectedNode,
+            selected: session.selectedNode,
             skipped: session.skippedCount,
-            path: session.chain.map(\.name).joined(separator: " / ")
+            path: session.chain.map(\.name).joined(separator: " / "),
+            includeLines: layout == .prompt
         )
-    }
-
-    private func resolveSelection() {
-        guard let id = session.selection, let root = session.root else {
-            selectedNode = nil
-            return
-        }
-        if let current = session.current, let child = current.children.first(where: { $0.id == id }) {
-            selectedNode = child
-            return
-        }
-        if root.id == id {
-            selectedNode = root
-            return
-        }
-        selectedNode = Self.find(id, under: root)
-    }
-
-    private static func find(_ id: UUID, under node: FileNode) -> FileNode? {
-        if node.id == id { return node }
-        for child in node.children {
-            if let found = find(id, under: child) { return found }
-        }
-        return nil
     }
 }
 
@@ -148,47 +119,60 @@ private struct CossFacts {
         root: FileNode,
         selected: FileNode?,
         skipped: Int,
-        path: String
+        path: String,
+        includeLines: Bool
     ) {
         let subject = selected ?? current
         let parentSize = subject.parent?.byteSize ?? subject.byteSize
         let share = ByteFormat.percent(subject.byteSize, of: parentSize)
-        let ranked = rankedChildren(current)
+        let subjectSizeText = ByteFormat.bytes(subject.byteSize)
+        let children = current.children
+
         headline = ByteFormat.bytes(current.byteSize)
         if let selected, selected.id != current.id {
             let of = selected.parent?.name ?? current.name
-            sentence = "\(selected.name) is \(ByteFormat.bytes(selected.byteSize)), \(share) of \(of)."
+            sentence = "\(selected.name) is \(subjectSizeText), \(share) of \(of)."
             note = "\(kindName(selected.category)) in \(of)."
         } else {
-            sentence = "\(current.children.count) items in \(current.name)."
+            sentence = "\(children.count) items in \(current.name)."
             note = "Folder size is the sum of the files inside."
         }
         specs = [
             ("Name", subject.name),
-            ("Size", ByteFormat.bytes(subject.byteSize)),
+            ("Size", subjectSizeText),
             ("Share", share),
             ("Kind", kindName(subject.category))
         ]
         counted = ByteFormat.bytes(root.byteSize)
-        childCount = "\(current.children.count)"
-        largest = ranked.first?.name ?? "—"
+        childCount = "\(children.count)"
+        // `children` is already maintained in descending byteSize order by DirectoryScanner and TreeEditor.
+        largest = children.first?.name ?? "—"
         self.skipped = "\(skipped)"
-        caption = "\(subject.name)  ·  \(ByteFormat.bytes(subject.byteSize))  ·  \(share)"
+        caption = "\(subject.name)  ·  \(subjectSizeText)  ·  \(share)"
         windowTitle = current.name
         self.path = path
         command = subject.name
-        let focus = ranked.firstIndex { $0.id == subject.id } ?? 0
-        let start = max(0, min(focus - 3, ranked.count - 8))
-        let window = ranked.dropFirst(start).prefix(8)
-        lines = window.map { node in
-            let parent = node.parent?.byteSize ?? current.byteSize
-            return (
-                node.id,
-                node.name,
-                ByteFormat.bytes(node.byteSize),
-                ByteFormat.percent(node.byteSize, of: parent),
-                node.id == subject.id && selected != nil
-            )
+
+        if includeLines, !children.isEmpty {
+            let focus = children.firstIndex { $0.id == subject.id } ?? 0
+            let start = max(0, min(focus - 3, children.count - 8))
+            let end = min(children.count, start + 8)
+            var built: [(id: UUID, name: String, size: String, share: String, hot: Bool)] = []
+            built.reserveCapacity(end - start)
+            for idx in start..<end {
+                let node = children[idx]
+                let parent = node.parent?.byteSize ?? current.byteSize
+                built.append((
+                    node.id,
+                    node.name,
+                    ByteFormat.bytes(node.byteSize),
+                    ByteFormat.percent(node.byteSize, of: parent),
+                    node.id == subject.id && selected != nil
+                ))
+            }
+            lines = built
+        } else {
+            lines = []
         }
     }
 }
@@ -202,13 +186,6 @@ private func kindName(_ category: FileCategory) -> String {
     case .archives: "Archives"
     case .documents: "Documents"
     case .other: "Other"
-    }
-}
-
-private func rankedChildren(_ folder: FileNode) -> [FileNode] {
-    folder.children.sorted { lhs, rhs in
-        if lhs.byteSize != rhs.byteSize { return lhs.byteSize > rhs.byteSize }
-        return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
     }
 }
 

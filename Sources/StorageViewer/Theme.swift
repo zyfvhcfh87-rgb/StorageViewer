@@ -15,6 +15,14 @@ enum Theme {
     static let selection = Color(red: 0xe8 / 255, green: 0xa2 / 255, blue: 0x3a / 255)
     static let onSelection = Color(red: 0x14 / 255, green: 0x14 / 255, blue: 0x14 / 255)
 
+    private static let codeColor = Color(red: 0x3d / 255, green: 0x7a / 255, blue: 0xe0 / 255)
+    private static let imagesColor = Color(red: 0x8b / 255, green: 0x5c / 255, blue: 0xf6 / 255)
+    private static let videoColor = Color(red: 0xe8 / 255, green: 0x5d / 255, blue: 0x8c / 255)
+    private static let audioColor = Color(red: 0xe6 / 255, green: 0xc5 / 255, blue: 0x3a / 255)
+    private static let archivesColor = Color(red: 0x2f / 255, green: 0xbf / 255, blue: 0x8a / 255)
+    private static let documentsColor = Color(red: 0x3c / 255, green: 0xb8 / 255, blue: 0xd9 / 255)
+    private static let otherColor = Color(red: 0x8a / 255, green: 0x8a / 255, blue: 0x8a / 255)
+
     static func components(for category: FileCategory) -> (CGFloat, CGFloat, CGFloat) {
         switch category {
         case .code:
@@ -35,8 +43,15 @@ enum Theme {
     }
 
     static func color(for category: FileCategory) -> Color {
-        let parts = components(for: category)
-        return Color(red: parts.0, green: parts.1, blue: parts.2)
+        switch category {
+        case .code: codeColor
+        case .images: imagesColor
+        case .video: videoColor
+        case .audio: audioColor
+        case .archives: archivesColor
+        case .documents: documentsColor
+        case .other: otherColor
+        }
     }
 
     static func labelColor(for category: FileCategory) -> Color {
@@ -65,18 +80,21 @@ struct QuietButtonStyle: ButtonStyle {
 }
 
 struct WindowChrome: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView()
-        DispatchQueue.main.async { style(view) }
-        return view
+    func makeNSView(context: Context) -> WindowChromeView {
+        WindowChromeView()
     }
 
-    func updateNSView(_ nsView: NSView, context: Context) {
-        DispatchQueue.main.async { style(nsView) }
-    }
+    func updateNSView(_ nsView: WindowChromeView, context: Context) {}
+}
 
-    private func style(_ view: NSView) {
-        guard let window = view.window else { return }
+/// Applies dark window chrome once when attached to a window instead of on every SwiftUI redraw.
+final class WindowChromeView: NSView {
+    private weak var configuredWindow: NSWindow?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard let window, window !== configuredWindow else { return }
+        configuredWindow = window
         window.title = "StorageViewer"
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true

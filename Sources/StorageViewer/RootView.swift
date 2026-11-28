@@ -219,15 +219,18 @@ private struct ResultsView: View {
     private var list: some View {
         if let root = session.root {
             LargestListView(
-                root: root,
+                rows: session.listRows,
+                headerCountText: session.listHeaderCountText,
+                isEmptyFolder: root.children.isEmpty,
                 expanded: session.expanded,
                 rootSize: root.byteSize,
-                filter: session.filter,
                 selection: session.selection,
                 scrollToken: session.listScrollToken,
-                revision: session.treeRevision,
+                hasMore: session.filterHasMore,
+                isFiltering: session.isFiltering,
                 onSelect: { session.selectFromList($0) },
-                onToggle: { session.toggleDisclosure($0) }
+                onToggle: { session.toggleDisclosure($0) },
+                onShowMore: { session.showMoreFilterResults() }
             )
         }
     }
@@ -238,9 +241,8 @@ private struct ResultsView: View {
             TreemapView(
                 folder: current,
                 selection: session.selection,
-                hovered: session.hoveredID,
-                filter: session.filter,
-                onSelect: { session.selectFromMap($0.id) },
+                brightIDs: session.filterBrightIDs,
+                onSelect: { session.selectFromMap($0) },
                 onZoom: { session.zoom($0) },
                 onHover: { session.hover($0) },
                 revision: session.treeRevision,

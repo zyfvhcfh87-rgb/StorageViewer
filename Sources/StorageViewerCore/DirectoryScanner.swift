@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 
 public struct ScanProgress: Sendable {
     public var filesSeen: Int
@@ -58,26 +59,22 @@ public enum DirectoryScanner {
     }
 }
 
-private struct ListedFile {
-    var name: String
-    var byteSize: Int64
-    var category: FileCategory
-    var identity: FileIdentity?
-}
-
-private struct MountedFolder {
-    var name: String
-    var identity: FileIdentity?
-}
-
-private struct DirRecord {
+private struct PendingDir {
     var name: String
     var denied: Bool
-    var files: [ListedFile]
+    var fileNodes: [FileNode]
+    var fileBytes: Int64
+    var fileMix: CategoryMix
+    var fileCount: Int
     var childIDs: [Int]
-    var mounts: [MountedFolder]
+    var mounts: [FileNode]
     var skipped: Int
     var identity: FileIdentity?
+}
+
+private enum DirSlot {
+    case ready(node: FileNode, files: Int, skipped: Int)
+    case pending(PendingDir)
 }
 
 private struct ScanJob {
@@ -85,6 +82,7 @@ private struct ScanJob {
     var fd: Int32
     var name: String
     var depth: Int
+    var identity: FileIdentity?
     /// Set when a folder listing ran out of file handles. The worker opens `resumePath` later.
     var resumePath: String?
     var resumeNames: [String]?
@@ -94,12 +92,20 @@ private struct ScanJob {
 private final class WorkQueue: @unchecked Sendable {
     private let cond = NSCondition()
     private var jobs: [ScanJob] = []
+    private var resumeJobs: [ScanJob] = []
     private var running = 0
     private var accept = true
     private var nextID = 0
+    private var closeWaiters = 0
+
+    var totalAssignedIDs: Int {
+        cond.lock()
+        defer { cond.unlock() }
+        return nextID
+    }
 
     /// Takes ownership of `fd`. Returns nil when the scan is stopping; the fd is closed.
-    func push(fd: Int32, name: String, depth: Int) -> Int? {
+    func push(fd: Int32, name: String, depth: Int, identity: FileIdentity?) -> Int? {
         cond.lock()
         defer { cond.unlock() }
         guard accept else {
@@ -108,7 +114,7 @@ private final class WorkQueue: @unchecked Sendable {
         }
         let id = nextID
         nextID += 1
-        jobs.append(ScanJob(id: id, fd: fd, name: name, depth: depth))
+        jobs.append(ScanJob(id: id, fd: fd, name: name, depth: depth, identity: identity))
         cond.signal()
         return id
     }
@@ -118,17 +124,17 @@ private final class WorkQueue: @unchecked Sendable {
         cond.lock()
         defer { cond.unlock() }
         guard accept else { return }
-        jobs.insert(
+        resumeJobs.append(
             ScanJob(
                 id: -1,
                 fd: -1,
                 name: "",
                 depth: depth,
+                identity: nil,
                 resumePath: path,
                 resumeNames: names,
                 attachTo: attachTo
-            ),
-            at: 0
+            )
         )
         cond.signal()
     }
@@ -138,33 +144,44 @@ private final class WorkQueue: @unchecked Sendable {
         cond.lock()
         defer { cond.unlock() }
         guard accept else { return false }
-        let help = running > 1 || jobs.contains(where: { $0.fd >= 0 })
+        let help = running > 1 || !jobs.isEmpty
         if !help { return false }
+        closeWaiters += 1
         cond.wait()
+        closeWaiters -= 1
         return accept
     }
 
-    func noteClosed() {
+    func noteClosedIfNeeded() {
         cond.lock()
-        cond.broadcast()
+        if closeWaiters > 0 {
+            cond.broadcast()
+        }
         cond.unlock()
     }
 
     func pop() -> ScanJob? {
         cond.lock()
         defer { cond.unlock() }
-        while jobs.isEmpty && running > 0 && accept {
+        while jobs.isEmpty && resumeJobs.isEmpty && running > 0 && accept {
             cond.wait()
         }
-        guard accept, !jobs.isEmpty else { return nil }
-        running += 1
-        return jobs.removeLast()
+        guard accept else { return nil }
+        if let job = jobs.popLast() {
+            running += 1
+            return job
+        }
+        if let job = resumeJobs.popLast() {
+            running += 1
+            return job
+        }
+        return nil
     }
 
     func complete() {
         cond.lock()
         running -= 1
-        if running == 0 && jobs.isEmpty {
+        if (running == 0 && jobs.isEmpty && resumeJobs.isEmpty) || closeWaiters > 0 {
             cond.broadcast()
         }
         cond.unlock()
@@ -175,6 +192,7 @@ private final class WorkQueue: @unchecked Sendable {
         accept = false
         let leftover = jobs
         jobs.removeAll(keepingCapacity: true)
+        resumeJobs.removeAll(keepingCapacity: true)
         cond.broadcast()
         cond.unlock()
         for job in leftover where job.fd >= 0 {
@@ -196,11 +214,11 @@ private func raiseOpenFileLimit() {
 }
 
 private final class ScanStats: @unchecked Sendable {
-    private let lock = NSLock()
+    private let lock = OSAllocatedUnfairLock()
     private var files = 0
     private var bytes: Int64 = 0
     private var skipped = 0
-    private var lastReport = Date.distantPast
+    private var lastReport: UInt64 = 0
 
     func add(
         files: Int,
@@ -210,16 +228,17 @@ private final class ScanStats: @unchecked Sendable {
         force: Bool = false
     ) {
         if files == 0 && bytes == 0 && skipped == 0 && !force { return }
-        lock.lock()
-        self.files += files
-        self.bytes += bytes
-        self.skipped += skipped
-        let now = Date()
-        let due = force || now.timeIntervalSince(lastReport) > 0.08
-        if due { lastReport = now }
-        let snapshot = ScanProgress(filesSeen: self.files, bytesCounted: self.bytes, skippedCount: self.skipped)
-        lock.unlock()
-        if due { progress(snapshot) }
+        let snapshot: ScanProgress? = lock.withLock {
+            self.files += files
+            self.bytes += bytes
+            self.skipped += skipped
+            let now = DispatchTime.now().uptimeNanoseconds
+            let due = force || (now &- lastReport) > 80_000_000
+            guard due else { return nil }
+            lastReport = now
+            return ScanProgress(filesSeen: self.files, bytesCounted: self.bytes, skippedCount: self.skipped)
+        }
+        if let snapshot { progress(snapshot) }
     }
 }
 
@@ -228,7 +247,7 @@ private final class ScanBuffer {
     let capacity: Int
 
     init() {
-        capacity = 1024 * 1024
+        capacity = 256 * 1024
         pointer = .allocate(byteCount: capacity, alignment: 16)
     }
 
@@ -237,9 +256,41 @@ private final class ScanBuffer {
     }
 }
 
+private final class WorkerResult: @unchecked Sendable {
+    var records: [(Int, DirSlot)] = []
+    var resumedChildren: [(Int, [Int])] = []
+}
+
 private func workerCount() -> Int {
     // Four workers is the knee on APFS. More threads start fighting over the same metadata.
     max(1, min(4, ProcessInfo.processInfo.activeProcessorCount))
+}
+
+@inline(__always)
+private func makeNodeID(workerSlot: UInt64, sequence: inout UInt64) -> UUID {
+    sequence &+= 1
+    let value = sequence
+    return UUID(uuid: uuid_t(
+        UInt8(truncatingIfNeeded: value >> 56),
+        UInt8(truncatingIfNeeded: value >> 48),
+        UInt8(truncatingIfNeeded: value >> 40),
+        UInt8(truncatingIfNeeded: value >> 32),
+        UInt8(truncatingIfNeeded: value >> 24),
+        UInt8(truncatingIfNeeded: value >> 16),
+        UInt8(truncatingIfNeeded: value >> 8),
+        UInt8(truncatingIfNeeded: value),
+        0, 0, 0, 0, 0, 0, 0,
+        UInt8(truncatingIfNeeded: workerSlot)
+    ))
+}
+
+@inline(__always)
+private func sortChildren(_ children: inout [FileNode]) {
+    guard children.count > 1 else { return }
+    children.sort { lhs, rhs in
+        if lhs.byteSize != rhs.byteSize { return lhs.byteSize > rhs.byteSize }
+        return lhs.name < rhs.name
+    }
 }
 
 private final class ParallelScanner: @unchecked Sendable {
@@ -247,11 +298,10 @@ private final class ParallelScanner: @unchecked Sendable {
     private let isCancelled: @Sendable () -> Bool
     private let queue = WorkQueue()
     private let stats = ScanStats()
-    private let recordsLock = NSLock()
-    private var records: [Int: DirRecord] = [:]
     private var rootDevice: dev_t = 0
     private var rootID = 0
-    private var nextNodeID: UInt64 = 0
+    private var slots: [DirSlot?] = []
+    private var assembleSeq: UInt64 = 0
 
     init(
         progress: @escaping @Sendable (ScanProgress) -> Void,
@@ -288,20 +338,25 @@ private final class ParallelScanner: @unchecked Sendable {
             )
         }
         var info = stat()
+        var rootIdentity: FileIdentity?
         if fstat(rootFd, &info) == 0 {
             rootDevice = info.st_dev
+            rootIdentity = FileIdentity(info)
         }
-        guard let id = queue.push(fd: rootFd, name: displayName, depth: 0) else {
+        guard let id = queue.push(fd: rootFd, name: displayName, depth: 0, identity: rootIdentity) else {
             return ScanOutcome(root: nil, filesSeen: 0, bytesCounted: 0, skippedCount: 0, cancelled: true, rootDenied: false, missing: false)
         }
         rootID = id
 
-        let group = DispatchGroup()
         let workers = workerCount()
-        for _ in 0..<workers {
+        let results = (0..<workers).map { _ in WorkerResult() }
+        let group = DispatchGroup()
+        for index in 0..<workers {
+            let result = results[index]
+            let workerSlot = UInt64(index + 1)
             group.enter()
             DispatchQueue.global(qos: .userInitiated).async { [self] in
-                self.worker()
+                self.worker(slot: workerSlot, result: result)
                 group.leave()
             }
         }
@@ -309,7 +364,26 @@ private final class ParallelScanner: @unchecked Sendable {
 
         stats.add(files: 0, bytes: 0, skipped: 0, progress: progress, force: true)
 
-        guard let built = build(rootID), !built.denied else {
+        // Merge thread-local records into a flat array without any locks.
+        let totalIDs = queue.totalAssignedIDs
+        slots = Array(repeating: nil, count: totalIDs)
+        for result in results {
+            for (dirID, slot) in result.records {
+                if dirID >= 0 && dirID < totalIDs {
+                    slots[dirID] = slot
+                }
+            }
+        }
+        for result in results {
+            for (parentID, extraChildren) in result.resumedChildren {
+                if parentID >= 0 && parentID < totalIDs, case .pending(var pending) = slots[parentID] {
+                    pending.childIDs.append(contentsOf: extraChildren)
+                    slots[parentID] = .pending(pending)
+                }
+            }
+        }
+
+        guard let built = assemble(rootID), !built.denied else {
             let cancelled = isCancelled()
             return ScanOutcome(
                 root: nil,
@@ -321,7 +395,7 @@ private final class ParallelScanner: @unchecked Sendable {
                 missing: false
             )
         }
-        built.node.linkParents()
+
         return ScanOutcome(
             root: built.node,
             filesSeen: built.files,
@@ -333,8 +407,26 @@ private final class ParallelScanner: @unchecked Sendable {
         )
     }
 
-    private func worker() {
+    private func worker(slot workerSlot: UInt64, result: WorkerResult) {
         let buffer = ScanBuffer()
+        var seq: UInt64 = 0
+        var pendingFiles = 0
+        var pendingBytes: Int64 = 0
+        var pendingSkipped = 0
+        var pendingDirs = 0
+
+        func flushStats(force: Bool = false) {
+            if force || pendingDirs >= 32 || pendingFiles >= 512 {
+                if pendingFiles > 0 || pendingBytes > 0 || pendingSkipped > 0 {
+                    stats.add(files: pendingFiles, bytes: pendingBytes, skipped: pendingSkipped, progress: progress)
+                    pendingFiles = 0
+                    pendingBytes = 0
+                    pendingSkipped = 0
+                }
+                pendingDirs = 0
+            }
+        }
+
         while let job = queue.pop() {
             defer { queue.complete() }
             if isCancelled() {
@@ -343,64 +435,422 @@ private final class ParallelScanner: @unchecked Sendable {
                 break
             }
             if job.resumePath != nil {
-                resume(job)
+                let resumedSkipped = resume(job, result: result)
+                pendingSkipped += resumedSkipped
             } else {
-                consume(job, buffer: buffer)
+                let delta = consume(job, buffer: buffer, workerSlot: workerSlot, seq: &seq, result: result)
+                pendingFiles += delta.files
+                pendingBytes += delta.bytes
+                pendingSkipped += delta.skipped
             }
+            pendingDirs += 1
+            flushStats()
         }
+        flushStats(force: true)
     }
 
-    private func consume(_ job: ScanJob, buffer: ScanBuffer) {
+    private func consume(
+        _ job: ScanJob,
+        buffer: ScanBuffer,
+        workerSlot: UInt64,
+        seq: inout UInt64,
+        result: WorkerResult
+    ) -> (files: Int, bytes: Int64, skipped: Int) {
         defer {
             close(job.fd)
-            queue.noteClosed()
         }
-        let identity = identity(of: job.fd)
-        let listed: BulkList
-        switch listWithBulk(fd: job.fd, buffer: buffer.pointer, capacity: buffer.capacity) {
-        case .ok(let entries):
-            if !entries.isEmpty, entries.allSatisfy({ $0.name.isEmpty && $0.kind != .denied }) {
-                listed = listFallback(fd: job.fd)
-            } else {
-                listed = .ok(entries)
-            }
-        case .fallback:
-            listed = listFallback(fd: job.fd)
-        case .denied:
-            store(job, DirRecord(name: job.name, denied: true, files: [], childIDs: [], mounts: [], skipped: 1, identity: identity))
-            stats.add(files: 0, bytes: 0, skipped: 1, progress: progress)
-            return
-        }
+        let dirIdentity = job.identity ?? identity(of: job.fd)
 
-        guard case .ok(let entries) = listed else {
-            store(job, DirRecord(name: job.name, denied: true, files: [], childIDs: [], mounts: [], skipped: 1, identity: identity))
-            stats.add(files: 0, bytes: 0, skipped: 1, progress: progress)
-            return
-        }
-
-        var files: [ListedFile] = []
+        var fileNodes: [FileNode] = []
         var childIDs: [Int] = []
-        var mounts: [MountedFolder] = []
+        var mounts: [FileNode] = []
         var deferred: [String] = []
-        var skipped = 0
+        var fileMix = CategoryMix.zero
+        var fileBytes: Int64 = 0
         var seen = 0
-        var bytes: Int64 = 0
-        var steps = 0
-        files.reserveCapacity(entries.count)
-        let childFlags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW
+        var skipped = 0
 
-        for entry in entries {
-            steps += 1
-            if steps & 4095 == 0, isCancelled() {
-                queue.stop()
+        let status = consumeWithBulk(
+            job: job,
+            buffer: buffer,
+            workerSlot: workerSlot,
+            seq: &seq,
+            fileNodes: &fileNodes,
+            childIDs: &childIDs,
+            mounts: &mounts,
+            deferred: &deferred,
+            fileMix: &fileMix,
+            fileBytes: &fileBytes,
+            seen: &seen,
+            skipped: &skipped
+        )
+
+        switch status {
+        case .ok:
+            break
+        case .denied:
+            result.records.append((
+                job.id,
+                .pending(PendingDir(
+                    name: job.name,
+                    denied: true,
+                    fileNodes: [],
+                    fileBytes: 0,
+                    fileMix: .zero,
+                    fileCount: 0,
+                    childIDs: [],
+                    mounts: [],
+                    skipped: 1,
+                    identity: dirIdentity
+                ))
+            ))
+            return (0, 0, 1)
+        case .fallback:
+            fileNodes.removeAll(keepingCapacity: true)
+            childIDs.removeAll(keepingCapacity: true)
+            mounts.removeAll(keepingCapacity: true)
+            deferred.removeAll(keepingCapacity: true)
+            fileMix = .zero
+            fileBytes = 0
+            seen = 0
+            skipped = 0
+            let fallbackOK = consumeWithFallback(
+                job: job,
+                workerSlot: workerSlot,
+                seq: &seq,
+                fileNodes: &fileNodes,
+                childIDs: &childIDs,
+                mounts: &mounts,
+                deferred: &deferred,
+                fileMix: &fileMix,
+                fileBytes: &fileBytes,
+                seen: &seen,
+                skipped: &skipped
+            )
+            if !fallbackOK {
+                result.records.append((
+                    job.id,
+                    .pending(PendingDir(
+                        name: job.name,
+                        denied: true,
+                        fileNodes: [],
+                        fileBytes: 0,
+                        fileMix: .zero,
+                        fileCount: 0,
+                        childIDs: [],
+                        mounts: [],
+                        skipped: 1,
+                        identity: dirIdentity
+                    ))
+                ))
+                return (0, 0, 1)
+            }
+        }
+
+        if !deferred.isEmpty {
+            if let dirPath = path(of: job.fd) {
+                queue.pushResume(path: dirPath, names: deferred, depth: job.depth, attachTo: job.id)
+            } else {
+                skipped += deferred.count
+            }
+        }
+
+        // Leaf directory fast path: build, sort, and wire parents right here in parallel!
+        if childIDs.isEmpty && deferred.isEmpty {
+            if !mounts.isEmpty {
+                fileNodes.append(contentsOf: mounts)
+            }
+            sortChildren(&fileNodes)
+            let node = FileNode(
+                id: makeNodeID(workerSlot: workerSlot, sequence: &seq),
+                name: job.name,
+                isDirectory: true,
+                byteSize: fileBytes,
+                category: fileMix.dominantCategory,
+                children: fileNodes,
+                mix: fileMix,
+                fileCount: seen,
+                fileID: dirIdentity
+            )
+            for child in fileNodes {
+                child.parent = node
+            }
+            result.records.append((job.id, .ready(node: node, files: seen, skipped: skipped)))
+        } else {
+            result.records.append((
+                job.id,
+                .pending(PendingDir(
+                    name: job.name,
+                    denied: false,
+                    fileNodes: fileNodes,
+                    fileBytes: fileBytes,
+                    fileMix: fileMix,
+                    fileCount: seen,
+                    childIDs: childIDs,
+                    mounts: mounts,
+                    skipped: skipped,
+                    identity: dirIdentity
+                ))
+            ))
+        }
+        return (seen, fileBytes, skipped)
+    }
+
+    private enum ConsumeStatus {
+        case ok
+        case denied
+        case fallback
+    }
+
+    private func consumeWithBulk(
+        job: ScanJob,
+        buffer: ScanBuffer,
+        workerSlot: UInt64,
+        seq: inout UInt64,
+        fileNodes: inout [FileNode],
+        childIDs: inout [Int],
+        mounts: inout [FileNode],
+        deferred: inout [String],
+        fileMix: inout CategoryMix,
+        fileBytes: inout Int64,
+        seen: inout Int,
+        skipped: inout Int
+    ) -> ConsumeStatus {
+        var attributes = attrlist()
+        attributes.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+        attributes.commonattr = attrgroup_t(
+            UInt32(ATTR_CMN_RETURNED_ATTRS)
+                | UInt32(ATTR_CMN_NAME)
+                | UInt32(ATTR_CMN_DEVID)
+                | UInt32(ATTR_CMN_ERROR)
+                | UInt32(ATTR_CMN_OBJTYPE)
+                | UInt32(ATTR_CMN_FILEID)
+        )
+        attributes.fileattr = attrgroup_t(UInt32(ATTR_FILE_DATALENGTH))
+
+        let childFlags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW
+        let attrSetSize = MemoryLayout<attribute_set_t>.size
+        let attrRefSize = MemoryLayout<attrreference_t>.size
+        var sawAny = false
+        var sawNonEmptyNonDenied = false
+        var sawNonDenied = false
+        var steps = 0
+
+        while true {
+            let count = getattrlistbulk(job.fd, &attributes, buffer.pointer, buffer.capacity, 0)
+            if count == 0 { break }
+            if count < 0 {
+                if !sawAny {
+                    if errno == EACCES || errno == EPERM { return .denied }
+                    return .fallback
+                }
                 break
             }
-            switch entry.kind {
-            case .denied:
+            sawAny = true
+            if fileNodes.isEmpty && count > 8 {
+                fileNodes.reserveCapacity(Int(count))
+            }
+
+            var offset = 0
+            for _ in 0..<count {
+                steps += 1
+                if steps & 4095 == 0, isCancelled() {
+                    queue.stop()
+                    return .ok
+                }
+
+                let base = buffer.pointer.advanced(by: offset)
+                let length = Int(base.loadUnaligned(as: UInt32.self))
+                if length < 8 || offset + length > buffer.capacity {
+                    return childIDs.isEmpty ? .fallback : .ok
+                }
+                offset += length
+
+                var cursor = 4
+                guard cursor + attrSetSize <= length else { continue }
+                let returned = base.advanced(by: cursor).loadUnaligned(as: attribute_set_t.self)
+                cursor += attrSetSize
+
+                var namePtr: UnsafePointer<CChar>?
+                var nameByteLen = 0
+                if returned.commonattr & UInt32(ATTR_CMN_NAME) != 0 {
+                    guard cursor + attrRefSize <= length else { continue }
+                    let referenceOrigin = cursor
+                    let reference = base.advanced(by: cursor).loadUnaligned(as: attrreference_t.self)
+                    cursor += attrRefSize
+                    let nameOffset = referenceOrigin + Int(reference.attr_dataoffset)
+                    let attrLen = Int(reference.attr_length)
+                    if attrLen > 1, nameOffset >= 0, nameOffset < length {
+                        let ptr = base.advanced(by: nameOffset).assumingMemoryBound(to: CChar.self)
+                        let maxScan = min(attrLen, length - nameOffset)
+                        var len = 0
+                        while len < maxScan && ptr[len] != 0 { len += 1 }
+                        if len > 0 {
+                            // Fast skip for "." and ".." without allocating any String.
+                            if len == 1 && ptr[0] == 0x2E { continue }
+                            if len == 2 && ptr[0] == 0x2E && ptr[1] == 0x2E { continue }
+                            namePtr = UnsafePointer(ptr)
+                            nameByteLen = len
+                        }
+                    }
+                }
+
+                var hasDevice = false
+                var device: dev_t = 0
+                if returned.commonattr & UInt32(ATTR_CMN_DEVID) != 0 {
+                    guard cursor + 4 <= length else { continue }
+                    device = dev_t(base.advanced(by: cursor).loadUnaligned(as: UInt32.self))
+                    hasDevice = true
+                    cursor += 4
+                }
+
+                var objectType: UInt32 = 0
+                if returned.commonattr & UInt32(ATTR_CMN_OBJTYPE) != 0 {
+                    guard cursor + 4 <= length else { continue }
+                    objectType = base.advanced(by: cursor).loadUnaligned(as: UInt32.self)
+                    cursor += 4
+                }
+
+                var hasInode = false
+                var inode: UInt64 = 0
+                if returned.commonattr & UInt32(ATTR_CMN_FILEID) != 0 {
+                    guard cursor + 8 <= length else { continue }
+                    inode = base.advanced(by: cursor).loadUnaligned(as: UInt64.self)
+                    hasInode = true
+                    cursor += 8
+                }
+
+                var errorCode: UInt32 = 0
+                if returned.commonattr & UInt32(ATTR_CMN_ERROR) != 0 {
+                    guard cursor + 4 <= length else { continue }
+                    errorCode = base.advanced(by: cursor).loadUnaligned(as: UInt32.self)
+                    cursor += 4
+                }
+
+                var dataLength: Int64 = 0
+                if returned.fileattr & UInt32(ATTR_FILE_DATALENGTH) != 0 {
+                    guard cursor + 8 <= length else { continue }
+                    dataLength = base.advanced(by: cursor).loadUnaligned(as: Int64.self)
+                }
+
+                if errorCode == UInt32(EACCES) || errorCode == UInt32(EPERM) || (errorCode != 0 && namePtr == nil) {
+                    skipped += 1
+                    continue
+                }
+
+                sawNonDenied = true
+                guard let namePtr, nameByteLen > 0 else { continue }
+                sawNonEmptyNonDenied = true
+
+                let entryIdentity: FileIdentity? = (hasDevice && hasInode)
+                    ? FileIdentity(device: UInt64(UInt32(truncatingIfNeeded: device)), inode: inode)
+                    : nil
+
+                let name = String(cString: namePtr)
+
+                if objectType == vnodeDirectory {
+                    if hasDevice && device != rootDevice {
+                        mounts.append(FileNode(
+                            id: makeNodeID(workerSlot: workerSlot, sequence: &seq),
+                            name: name,
+                            isDirectory: true,
+                            byteSize: 0,
+                            category: .other,
+                            fileID: entryIdentity
+                        ))
+                        continue
+                    }
+                    if job.depth >= 400 {
+                        skipped += 1
+                        continue
+                    }
+                    if !deferred.isEmpty {
+                        deferred.append(name)
+                        continue
+                    }
+                    let childFd = openat(job.fd, namePtr, childFlags)
+                    if childFd < 0 {
+                        if errno == EMFILE || errno == ENFILE {
+                            deferred.append(name)
+                        } else {
+                            skipped += 1
+                        }
+                        continue
+                    }
+                    if let childID = queue.push(fd: childFd, name: name, depth: job.depth + 1, identity: entryIdentity) {
+                        childIDs.append(childID)
+                    }
+                } else {
+                    let size = max(0, dataLength)
+                    let rawBytes = UnsafeBufferPointer(
+                        start: UnsafeRawPointer(namePtr).assumingMemoryBound(to: UInt8.self),
+                        count: nameByteLen
+                    )
+                    let category = FileCategory.classifyUTF8(rawBytes) ?? FileCategory.classify(name: name)
+                    fileNodes.append(FileNode(
+                        id: makeNodeID(workerSlot: workerSlot, sequence: &seq),
+                        name: name,
+                        isDirectory: false,
+                        byteSize: size,
+                        category: category,
+                        fileID: entryIdentity
+                    ))
+                    fileMix.add(category, bytes: size)
+                    fileBytes += size
+                    seen += 1
+                }
+            }
+        }
+
+        if sawNonDenied && !sawNonEmptyNonDenied && childIDs.isEmpty {
+            return .fallback
+        }
+        return .ok
+    }
+
+    private func consumeWithFallback(
+        job: ScanJob,
+        workerSlot: UInt64,
+        seq: inout UInt64,
+        fileNodes: inout [FileNode],
+        childIDs: inout [Int],
+        mounts: inout [FileNode],
+        deferred: inout [String],
+        fileMix: inout CategoryMix,
+        fileBytes: inout Int64,
+        seen: inout Int,
+        skipped: inout Int
+    ) -> Bool {
+        guard let dirPath = path(of: job.fd) else { return false }
+        let url = URL(fileURLWithPath: dirPath)
+        let names: [String]
+        do {
+            names = try FileManager.default.contentsOfDirectory(atPath: url.path)
+        } catch {
+            return false
+        }
+
+        let childFlags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW
+        fileNodes.reserveCapacity(names.count)
+        for name in names {
+            if name == "." || name == ".." { continue }
+            var info = stat()
+            if lstat(url.appendingPathComponent(name).path, &info) != 0 {
                 skipped += 1
-            case .directory:
-                if let device = entry.device, device != rootDevice {
-                    mounts.append(MountedFolder(name: entry.name, identity: entry.identity))
+                continue
+            }
+            let mode = info.st_mode & S_IFMT
+            let entryIdentity = FileIdentity(info)
+            if mode == S_IFDIR {
+                if info.st_dev != rootDevice {
+                    mounts.append(FileNode(
+                        id: makeNodeID(workerSlot: workerSlot, sequence: &seq),
+                        name: name,
+                        isDirectory: true,
+                        byteSize: 0,
+                        category: .other,
+                        fileID: entryIdentity
+                    ))
                     continue
                 }
                 if job.depth >= 400 {
@@ -408,60 +858,50 @@ private final class ParallelScanner: @unchecked Sendable {
                     continue
                 }
                 if !deferred.isEmpty {
-                    deferred.append(entry.name)
+                    deferred.append(name)
                     continue
                 }
-                let childFd = entry.name.withCString { openat(job.fd, $0, childFlags) }
+                let childFd = name.withCString { openat(job.fd, $0, childFlags) }
                 if childFd < 0 {
                     if errno == EMFILE || errno == ENFILE {
-                        deferred.append(entry.name)
+                        deferred.append(name)
                     } else {
                         skipped += 1
                     }
                     continue
                 }
-                if let childID = queue.push(fd: childFd, name: entry.name, depth: job.depth + 1) {
+                if let childID = queue.push(fd: childFd, name: name, depth: job.depth + 1, identity: entryIdentity) {
                     childIDs.append(childID)
                 }
-            case .file:
-                let size = max(0, entry.byteSize)
-                files.append(ListedFile(
-                    name: entry.name,
+            } else {
+                let size = max(0, Int64(info.st_size))
+                let category = FileCategory.classify(name: name)
+                fileNodes.append(FileNode(
+                    id: makeNodeID(workerSlot: workerSlot, sequence: &seq),
+                    name: name,
+                    isDirectory: false,
                     byteSize: size,
-                    category: FileCategory.classify(name: entry.name),
-                    identity: entry.identity
+                    category: category,
+                    fileID: entryIdentity
                 ))
+                fileMix.add(category, bytes: size)
+                fileBytes += size
                 seen += 1
-                bytes += size
             }
         }
-
-        store(job, DirRecord(
-            name: job.name,
-            denied: false,
-            files: files,
-            childIDs: childIDs,
-            mounts: mounts,
-            skipped: skipped,
-            identity: identity
-        ))
-        if !deferred.isEmpty, let path = path(of: job.fd) {
-            queue.pushResume(path: path, names: deferred, depth: job.depth, attachTo: job.id)
-        } else {
-            skipped += deferred.count
-        }
-        stats.add(files: seen, bytes: bytes, skipped: skipped, progress: progress)
+        return true
     }
 
     /// Opens folders that were deferred when the process was out of file handles.
-    private func resume(_ job: ScanJob) {
-        guard let path = job.resumePath, let names = job.resumeNames, let parentID = job.attachTo else { return }
+    private func resume(_ job: ScanJob, result: WorkerResult) -> Int {
+        guard let path = job.resumePath, let names = job.resumeNames, let parentID = job.attachTo else { return 0 }
         let childFlags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW
         var tries = 0
+        var totalSkipped = 0
         while true {
             if isCancelled() {
                 queue.stop()
-                return
+                return totalSkipped
             }
             let parent = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
             if parent < 0 {
@@ -469,13 +909,12 @@ private final class ParallelScanner: @unchecked Sendable {
                     tries += 1
                     continue
                 }
-                stats.add(files: 0, bytes: 0, skipped: names.count, progress: progress)
-                return
+                totalSkipped += names.count
+                return totalSkipped
             }
 
             var opened: [Int] = []
             var rest: [String] = []
-            var skipped = 0
             for (index, name) in names.enumerated() {
                 let childFd = name.withCString { openat(parent, $0, childFlags) }
                 if childFd < 0 {
@@ -483,40 +922,28 @@ private final class ParallelScanner: @unchecked Sendable {
                         rest = Array(names[index...])
                         break
                     }
-                    skipped += 1
+                    totalSkipped += 1
                     continue
                 }
-                if let childID = queue.push(fd: childFd, name: name, depth: job.depth + 1) {
+                if let childID = queue.push(fd: childFd, name: name, depth: job.depth + 1, identity: nil) {
                     opened.append(childID)
                 }
             }
             close(parent)
-            queue.noteClosed()
-            if !opened.isEmpty { addChildren(opened, to: parentID) }
-            if skipped > 0 {
-                stats.add(files: 0, bytes: 0, skipped: skipped, progress: progress)
+            queue.noteClosedIfNeeded()
+            if !opened.isEmpty {
+                result.resumedChildren.append((parentID, opened))
             }
-            guard !rest.isEmpty else { return }
+            guard !rest.isEmpty else { return totalSkipped }
             if !opened.isEmpty {
                 queue.pushResume(path: path, names: rest, depth: job.depth, attachTo: parentID)
-                return
+                return totalSkipped
             }
             tries += 1
             if tries < 64, queue.waitForClose() { continue }
-            stats.add(files: 0, bytes: 0, skipped: rest.count, progress: progress)
-            return
+            totalSkipped += rest.count
+            return totalSkipped
         }
-    }
-
-    private func listFallback(fd: Int32) -> BulkList {
-        guard let path = path(of: fd) else { return .denied }
-        return listWithFileManager(URL(fileURLWithPath: path))
-    }
-
-    private func store(_ job: ScanJob, _ record: DirRecord) {
-        recordsLock.lock()
-        records[job.id] = record
-        recordsLock.unlock()
     }
 
     private struct Built {
@@ -526,78 +953,68 @@ private final class ParallelScanner: @unchecked Sendable {
         var denied: Bool
     }
 
-    private func build(_ id: Int) -> Built? {
-        recordsLock.lock()
-        let record = records.removeValue(forKey: id)
-        recordsLock.unlock()
-        guard let record else { return nil }
-        if record.denied {
-            return Built(
-                node: FileNode(id: nextIdentifier(), name: record.name, isDirectory: true, byteSize: 0, category: .other, fileID: record.identity),
-                files: 0,
-                skipped: max(record.skipped, 1),
-                denied: true
-            )
-        }
+    private func assemble(_ id: Int) -> Built? {
+        guard id >= 0 && id < slots.count, let slot = slots[id] else { return nil }
+        slots[id] = nil
 
-        var children: [FileNode] = []
-        var files = 0
-        var skipped = record.skipped
-        children.reserveCapacity(record.files.count + record.childIDs.count + record.mounts.count)
+        switch slot {
+        case .ready(let node, let files, let skipped):
+            return Built(node: node, files: files, skipped: skipped, denied: false)
 
-        for file in record.files {
-            children.append(FileNode(
-                id: nextIdentifier(),
-                name: file.name,
-                isDirectory: false,
-                byteSize: file.byteSize,
-                category: file.category,
-                fileID: file.identity
-            ))
-            files += 1
-        }
-        for childID in record.childIDs {
-            guard let child = build(childID) else { continue }
-            skipped += child.skipped
-            if child.denied { continue }
-            children.append(child.node)
-            files += child.files
-        }
-        for mount in record.mounts {
-            children.append(FileNode(
-                id: nextIdentifier(),
-                name: mount.name,
+        case .pending(let pending):
+            if pending.denied {
+                return Built(
+                    node: FileNode(
+                        id: makeNodeID(workerSlot: 255, sequence: &assembleSeq),
+                        name: pending.name,
+                        isDirectory: true,
+                        byteSize: 0,
+                        category: .other,
+                        fileID: pending.identity
+                    ),
+                    files: 0,
+                    skipped: max(pending.skipped, 1),
+                    denied: true
+                )
+            }
+
+            var children = pending.fileNodes
+            children.reserveCapacity(pending.fileNodes.count + pending.childIDs.count + pending.mounts.count)
+            var totalBytes = pending.fileBytes
+            var totalMix = pending.fileMix
+            var totalFiles = pending.fileCount
+            var totalSkipped = pending.skipped
+
+            for childID in pending.childIDs {
+                guard let child = assemble(childID) else { continue }
+                totalSkipped += child.skipped
+                if child.denied { continue }
+                children.append(child.node)
+                totalBytes += child.node.byteSize
+                totalMix.add(child.node.categoryMix)
+                totalFiles += child.files
+            }
+            if !pending.mounts.isEmpty {
+                children.append(contentsOf: pending.mounts)
+            }
+
+            sortChildren(&children)
+            let node = FileNode(
+                id: makeNodeID(workerSlot: 255, sequence: &assembleSeq),
+                name: pending.name,
                 isDirectory: true,
-                byteSize: 0,
-                category: .other,
-                fileID: mount.identity
-            ))
+                byteSize: totalBytes,
+                category: totalMix.dominantCategory,
+                children: children,
+                mix: totalMix,
+                fileCount: totalFiles,
+                fileID: pending.identity
+            )
+            for child in children {
+                child.parent = node
+            }
+            return Built(node: node, files: totalFiles, skipped: totalSkipped, denied: false)
         }
-
-        children.sort { lhs, rhs in
-            if lhs.byteSize != rhs.byteSize { return lhs.byteSize > rhs.byteSize }
-            return lhs.name < rhs.name
-        }
-        let size = children.reduce(Int64(0)) { $0 + $1.byteSize }
-        let node = FileNode(
-            id: nextIdentifier(),
-            name: record.name,
-            isDirectory: true,
-            byteSize: size,
-            category: .other,
-            children: children,
-            fileID: record.identity
-        )
-        return Built(node: node, files: files, skipped: skipped, denied: false)
-    }
-
-    private func addChildren(_ ids: [Int], to recordID: Int) {
-        recordsLock.lock()
-        if var record = records[recordID] {
-            record.childIDs.append(contentsOf: ids)
-            records[recordID] = record
-        }
-        recordsLock.unlock()
     }
 
     private func identity(of fd: Int32) -> FileIdentity? {
@@ -605,160 +1022,9 @@ private final class ParallelScanner: @unchecked Sendable {
         guard fstat(fd, &info) == 0 else { return nil }
         return FileIdentity(info)
     }
-
-    private func nextIdentifier() -> UUID {
-        nextNodeID += 1
-        let value = nextNodeID
-        return UUID(uuid: uuid_t(
-            UInt8(truncatingIfNeeded: value >> 56),
-            UInt8(truncatingIfNeeded: value >> 48),
-            UInt8(truncatingIfNeeded: value >> 40),
-            UInt8(truncatingIfNeeded: value >> 32),
-            UInt8(truncatingIfNeeded: value >> 24),
-            UInt8(truncatingIfNeeded: value >> 16),
-            UInt8(truncatingIfNeeded: value >> 8),
-            UInt8(truncatingIfNeeded: value),
-            0, 0, 0, 0, 0, 0, 0, 1
-        ))
-    }
-}
-
-private struct BulkEntry {
-    enum Kind {
-        case file
-        case directory
-        case denied
-    }
-
-    var name: String
-    var kind: Kind
-    var byteSize: Int64
-    var device: dev_t?
-    var inode: UInt64?
-
-    var identity: FileIdentity? {
-        guard let device, let inode else { return nil }
-        return FileIdentity(device: UInt64(UInt32(truncatingIfNeeded: device)), inode: inode)
-    }
-}
-
-private enum BulkList {
-    case ok([BulkEntry])
-    case denied
-    case fallback
 }
 
 private let vnodeDirectory: UInt32 = 2
-private let vnodeSymlink: UInt32 = 5
-
-private func listWithBulk(fd: Int32, buffer: UnsafeMutableRawPointer, capacity: Int) -> BulkList {
-    var attributes = attrlist()
-    attributes.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
-    attributes.commonattr = attrgroup_t(
-        UInt32(ATTR_CMN_RETURNED_ATTRS)
-            | UInt32(ATTR_CMN_NAME)
-            | UInt32(ATTR_CMN_DEVID)
-            | UInt32(ATTR_CMN_ERROR)
-            | UInt32(ATTR_CMN_OBJTYPE)
-            | UInt32(ATTR_CMN_FILEID)
-    )
-    attributes.fileattr = attrgroup_t(UInt32(ATTR_FILE_DATALENGTH))
-
-    var entries: [BulkEntry] = []
-    var sawAny = false
-
-    while true {
-        let count = getattrlistbulk(fd, &attributes, buffer, capacity, 0)
-        if count == 0 { break }
-        if count < 0 {
-            if !sawAny {
-                if errno == EACCES || errno == EPERM { return .denied }
-                return .fallback
-            }
-            break
-        }
-        sawAny = true
-        var offset = 0
-        for _ in 0..<count {
-            let base = buffer.advanced(by: offset)
-            let length = Int(base.loadUnaligned(as: UInt32.self))
-            if length < 8 || offset + length > capacity { return .fallback }
-            if let entry = parseBulkEntry(base: base, length: length) {
-                entries.append(entry)
-            }
-            offset += length
-        }
-    }
-    return .ok(entries)
-}
-
-private func parseBulkEntry(base: UnsafeMutableRawPointer, length: Int) -> BulkEntry? {
-    var cursor = 4
-    guard cursor + MemoryLayout<attribute_set_t>.size <= length else { return nil }
-    let returned = base.advanced(by: cursor).loadUnaligned(as: attribute_set_t.self)
-    cursor += MemoryLayout<attribute_set_t>.size
-
-    var name = ""
-    if returned.commonattr & UInt32(ATTR_CMN_NAME) != 0 {
-        guard cursor + MemoryLayout<attrreference_t>.size <= length else { return nil }
-        let referenceOrigin = cursor
-        let referencePointer = base.advanced(by: cursor)
-        let reference = referencePointer.loadUnaligned(as: attrreference_t.self)
-        cursor += MemoryLayout<attrreference_t>.size
-        let nameOffset = referenceOrigin + Int(reference.attr_dataoffset)
-        let nameLength = Int(reference.attr_length)
-        if nameLength > 1, nameOffset >= 0, nameOffset < length {
-            name = String(cString: base.advanced(by: nameOffset).assumingMemoryBound(to: CChar.self))
-        }
-    }
-    if name == "." || name == ".." { return nil }
-
-    var device: dev_t?
-    if returned.commonattr & UInt32(ATTR_CMN_DEVID) != 0 {
-        guard cursor + 4 <= length else { return nil }
-        device = dev_t(base.advanced(by: cursor).loadUnaligned(as: UInt32.self))
-        cursor += 4
-    }
-
-    var objectType: UInt32 = 0
-    if returned.commonattr & UInt32(ATTR_CMN_OBJTYPE) != 0 {
-        guard cursor + 4 <= length else { return nil }
-        objectType = base.advanced(by: cursor).loadUnaligned(as: UInt32.self)
-        cursor += 4
-    }
-
-    var inode: UInt64?
-    if returned.commonattr & UInt32(ATTR_CMN_FILEID) != 0 {
-        guard cursor + 8 <= length else { return nil }
-        inode = base.advanced(by: cursor).loadUnaligned(as: UInt64.self)
-        cursor += 8
-    }
-
-    var errorCode: UInt32 = 0
-    if returned.commonattr & UInt32(ATTR_CMN_ERROR) != 0 {
-        guard cursor + 4 <= length else { return nil }
-        errorCode = base.advanced(by: cursor).loadUnaligned(as: UInt32.self)
-        cursor += 4
-    }
-
-    var dataLength: Int64 = 0
-    if returned.fileattr & UInt32(ATTR_FILE_DATALENGTH) != 0 {
-        guard cursor + 8 <= length else { return nil }
-        dataLength = base.advanced(by: cursor).loadUnaligned(as: Int64.self)
-    }
-
-    if errorCode == UInt32(EACCES) || errorCode == UInt32(EPERM) || (errorCode != 0 && name.isEmpty) {
-        return BulkEntry(name: name, kind: .denied, byteSize: 0, device: device, inode: inode)
-    }
-    if objectType == vnodeDirectory {
-        return BulkEntry(name: name, kind: .directory, byteSize: 0, device: device, inode: inode)
-    }
-    let size = max(0, dataLength)
-    if objectType == vnodeSymlink {
-        return BulkEntry(name: name, kind: .file, byteSize: size, device: device, inode: inode)
-    }
-    return BulkEntry(name: name, kind: .file, byteSize: size, device: device, inode: inode)
-}
 
 private func path(of fd: Int32) -> String? {
     var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
@@ -766,32 +1032,4 @@ private func path(of fd: Int32) -> String? {
     let end = buffer.firstIndex(of: 0) ?? buffer.count
     let bytes = buffer.prefix(end).map { UInt8(bitPattern: $0) }
     return String(decoding: bytes, as: UTF8.self)
-}
-
-private func listWithFileManager(_ url: URL) -> BulkList {
-    let names: [String]
-    do {
-        names = try FileManager.default.contentsOfDirectory(atPath: url.path)
-    } catch {
-        return .denied
-    }
-
-    var entries: [BulkEntry] = []
-    entries.reserveCapacity(names.count)
-    for name in names {
-        if name == "." || name == ".." { continue }
-        var info = stat()
-        if lstat(url.appendingPathComponent(name).path, &info) != 0 {
-            entries.append(BulkEntry(name: name, kind: .denied, byteSize: 0, device: nil, inode: nil))
-            continue
-        }
-        let mode = info.st_mode & S_IFMT
-        let inode = UInt64(info.st_ino)
-        if mode == S_IFDIR {
-            entries.append(BulkEntry(name: name, kind: .directory, byteSize: 0, device: info.st_dev, inode: inode))
-        } else {
-            entries.append(BulkEntry(name: name, kind: .file, byteSize: max(0, Int64(info.st_size)), device: info.st_dev, inode: inode))
-        }
-    }
-    return .ok(entries)
 }
