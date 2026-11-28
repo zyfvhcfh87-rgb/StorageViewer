@@ -9,29 +9,43 @@ public enum FileCategory: String, CaseIterable, Sendable {
     case documents
     case other
 
-    public static func classify(name: String) -> FileCategory {
-        var name = name
-        if let result = name.withUTF8({ classifyUTF8($0) }) {
-            return result
+    public var displayName: String {
+        switch self {
+        case .code: "Code"
+        case .images: "Images"
+        case .video: "Video"
+        case .audio: "Audio"
+        case .archives: "Archives"
+        case .documents: "Documents"
+        case .other: "Other"
         }
-        return classifyUTF8Slow(name)
     }
 
-    /// Fast zero-allocation classification directly from raw UTF-8 filename bytes.
+    public static func classify(name: String) -> FileCategory {
+        var copy = name
+        if let fast = copy.withUTF8({ classifyUTF8($0) }) {
+            return fast
+        }
+        let ext = fastExtension(name)
+        if ext.isEmpty {
+            return exactNameMap[asciiLowercased(name[...])] ?? .other
+        }
+        return extensionMap[ext] ?? .other
+    }
+
+    /// Zero-allocation UTF-8 classification for ASCII extensions and exact code filenames.
     public static func classifyUTF8(_ bytes: UnsafeBufferPointer<UInt8>) -> FileCategory? {
         let count = bytes.count
         guard count > 0 else { return .other }
 
-        // Find the last '.' byte (0x2E).
         var dot = count - 1
         while dot > 0 && bytes[dot] != 0x2E {
             dot -= 1
         }
 
         if dot == 0 || bytes[dot] != 0x2E {
-            // No extension (or hidden file like ".bashrc" with dot only at index 0).
-            guard count >= 7 && count <= 13 else { return .other }
-            return classifyExtensionlessUTF8(bytes)
+            guard count >= 7 && count <= 14 else { return .other }
+            return classifyExactNameUTF8(bytes)
         }
 
         let extStart = dot + 1
@@ -61,22 +75,7 @@ public enum FileCategory: String, CaseIterable, Sendable {
         return .other
     }
 
-    private static func classifyUTF8Slow(_ name: String) -> FileCategory {
-        guard let dot = name.lastIndex(of: "."), dot != name.startIndex else {
-            switch name.lowercased() {
-            case "makefile", "dockerfile", "containerfile", "gemfile", "rakefile", "podfile":
-                return .code
-            default:
-                return .other
-            }
-        }
-        let extStart = name.index(after: dot)
-        guard extStart < name.endIndex else { return .other }
-        let ext = name[extStart...].lowercased()
-        return fallbackExtensions[ext] ?? .other
-    }
-
-    private static func classifyExtensionlessUTF8(_ bytes: UnsafeBufferPointer<UInt8>) -> FileCategory {
+    private static func classifyExactNameUTF8(_ bytes: UnsafeBufferPointer<UInt8>) -> FileCategory {
         switch bytes.count {
         case 7:
             if asciiEqualsLower(bytes, start: 0, expected: "gemfile")
@@ -89,11 +88,17 @@ public enum FileCategory: String, CaseIterable, Sendable {
                 return .code
             }
         case 10:
-            if asciiEqualsLower(bytes, start: 0, expected: "dockerfile") {
+            if asciiEqualsLower(bytes, start: 0, expected: "dockerfile")
+                || asciiEqualsLower(bytes, start: 0, expected: ".gitignore") {
                 return .code
             }
         case 13:
-            if asciiEqualsLower(bytes, start: 0, expected: "containerfile") {
+            if asciiEqualsLower(bytes, start: 0, expected: "containerfile")
+                || asciiEqualsLower(bytes, start: 0, expected: ".editorconfig") {
+                return .code
+            }
+        case 14:
+            if asciiEqualsLower(bytes, start: 0, expected: ".gitattributes") {
                 return .code
             }
         default:
@@ -125,54 +130,96 @@ public enum FileCategory: String, CaseIterable, Sendable {
 
     private static let shortExtensionTable: [UInt64: FileCategory] = {
         var table: [UInt64: FileCategory] = [:]
-        table.reserveCapacity(fallbackExtensions.count)
-        for (ext, cat) in fallbackExtensions where ext.utf8.count <= 8 {
+        table.reserveCapacity(extensionMap.count)
+        for (ext, cat) in extensionMap where ext.utf8.count <= 8 {
             table[packASCII(ext)] = cat
         }
         return table
     }()
 
-    private static let fallbackExtensions: [String: FileCategory] = {
+    /// Extracts and lowercases the path extension without Objective-C bridging.
+    private static func fastExtension(_ name: String) -> String {
+        let utf8 = name.utf8
+        guard let dot = utf8.lastIndex(of: 0x2E), dot != utf8.startIndex else { return "" }
+        let extStart = utf8.index(after: dot)
+        guard extStart < utf8.endIndex else { return "" }
+        return asciiLowercased(name[extStart...])
+    }
+
+    /// Fast ASCII lowercasing that avoids ICU overhead for the common case.
+    private static func asciiLowercased(_ slice: Substring) -> String {
+        let utf8 = slice.utf8
+        var hasUppercase = false
+        for byte in utf8 {
+            if byte >= 0x80 {
+                return slice.lowercased()
+            }
+            if byte >= 0x41 && byte <= 0x5A {
+                hasUppercase = true
+            }
+        }
+        if !hasUppercase {
+            return String(slice)
+        }
+        return String(unsafeUninitializedCapacity: utf8.count) { buffer in
+            var index = 0
+            for byte in utf8 {
+                buffer[index] = (byte >= 0x41 && byte <= 0x5A) ? (byte &+ 32) : byte
+                index += 1
+            }
+            return index
+        }
+    }
+
+    private static let exactNameMap: [String: FileCategory] = [
+        "makefile": .code,
+        "dockerfile": .code,
+        "containerfile": .code,
+        "gemfile": .code,
+        "rakefile": .code,
+        "podfile": .code,
+        ".gitignore": .code,
+        ".gitattributes": .code,
+        ".editorconfig": .code
+    ]
+
+    private static let extensionMap: [String: FileCategory] = {
         var map: [String: FileCategory] = [:]
-        for ext in [
-            "swift", "m", "mm", "h", "hh", "c", "cc", "cpp", "cxx", "hpp", "hxx",
-            "rs", "py", "pyi", "rb", "php", "java", "kt", "kts", "scala", "go",
-            "cs", "fs", "hs", "ml", "erl", "ex", "exs", "clj", "lua", "pl", "r",
-            "js", "jsx", "mjs", "cjs", "ts", "tsx", "vue", "svelte",
-            "html", "htm", "css", "scss", "sass", "less",
-            "json", "xml", "yml", "yaml", "toml", "ini", "plist",
-            "sh", "bash", "zsh", "fish", "sql", "gradle", "cmake",
-            "lock", "mod", "sum", "gitignore", "gitattributes", "editorconfig"
-        ] {
-            map[ext] = .code
-        }
-        for ext in [
-            "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "tif", "tiff",
-            "bmp", "ico", "icns", "svg", "raw", "dng", "psd", "ai", "eps"
-        ] {
-            map[ext] = .images
-        }
-        for ext in [
-            "mp4", "mov", "m4v", "mkv", "avi", "webm", "wmv", "flv", "mpg", "mpeg"
-        ] {
-            map[ext] = .video
-        }
-        for ext in [
-            "mp3", "wav", "aac", "flac", "m4a", "aiff", "aif", "ogg", "opus", "wma"
-        ] {
-            map[ext] = .audio
-        }
-        for ext in [
-            "zip", "gz", "tgz", "bz2", "xz", "7z", "rar", "tar", "dmg", "iso", "pkg"
-        ] {
-            map[ext] = .archives
-        }
-        for ext in [
-            "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
-            "pages", "numbers", "key", "txt", "rtf", "md", "csv",
-            "epub", "odt", "ods", "odp"
-        ] {
-            map[ext] = .documents
+        map.reserveCapacity(140)
+        let groups: [(FileCategory, [String])] = [
+            (.code, [
+                "swift", "m", "mm", "h", "hh", "c", "cc", "cpp", "cxx", "hpp", "hxx",
+                "rs", "py", "pyi", "rb", "php", "java", "kt", "kts", "scala", "go",
+                "cs", "fs", "hs", "ml", "erl", "ex", "exs", "clj", "lua", "pl", "r",
+                "js", "jsx", "mjs", "cjs", "ts", "tsx", "vue", "svelte",
+                "html", "htm", "css", "scss", "sass", "less",
+                "json", "xml", "yml", "yaml", "toml", "ini", "plist",
+                "sh", "bash", "zsh", "fish", "sql", "gradle", "cmake",
+                "lock", "mod", "sum", "gitignore", "gitattributes", "editorconfig"
+            ]),
+            (.images, [
+                "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "tif", "tiff",
+                "bmp", "ico", "icns", "svg", "raw", "dng", "psd", "ai", "eps"
+            ]),
+            (.video, [
+                "mp4", "mov", "m4v", "mkv", "avi", "webm", "wmv", "flv", "mpg", "mpeg"
+            ]),
+            (.audio, [
+                "mp3", "wav", "aac", "flac", "m4a", "aiff", "aif", "ogg", "opus", "wma"
+            ]),
+            (.archives, [
+                "zip", "gz", "tgz", "bz2", "xz", "7z", "rar", "tar", "dmg", "iso", "pkg"
+            ]),
+            (.documents, [
+                "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
+                "pages", "numbers", "key", "txt", "rtf", "md", "csv",
+                "epub", "odt", "ods", "odp"
+            ])
+        ]
+        for (category, extensions) in groups {
+            for ext in extensions {
+                map[ext] = category
+            }
         }
         return map
     }()

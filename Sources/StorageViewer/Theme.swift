@@ -10,6 +10,15 @@ enum Theme {
     static let text = Color(red: 0xec / 255, green: 0xec / 255, blue: 0xec / 255)
     static let secondary = Color(red: 0x8b / 255, green: 0x8b / 255, blue: 0x8b / 255)
     static let accent = Color(red: 0x4c / 255, green: 0x8b / 255, blue: 0xf5 / 255)
+    /// Coss header. The white pill is the one selection; everything else stays hairline and muted.
+    static let chromeWhite = Color(red: 0xf4 / 255, green: 0xf4 / 255, blue: 0xf5 / 255)
+    static let chromeInk = Color(red: 0x17 / 255, green: 0x17 / 255, blue: 0x17 / 255)
+    static let chromeMuted = Color(red: 0x9a / 255, green: 0x9a / 255, blue: 0x9a / 255)
+    static let chromeFaint = Color(red: 0x6e / 255, green: 0x6e / 255, blue: 0x6e / 255)
+    static let chromeHairline = Color.white.opacity(0.08)
+    static let chromeFill = Color.white.opacity(0.04)
+    static let chromeHover = Color.white.opacity(0.08)
+    static let chromeStroke = Color.white.opacity(0.16)
     static let labelInk = Color(red: 0x12 / 255, green: 0x12 / 255, blue: 0x12 / 255)
     /// Amber is the selection only. Type blocks use the category colors.
     static let selection = Color(red: 0xe8 / 255, green: 0xa2 / 255, blue: 0x3a / 255)
@@ -23,25 +32,6 @@ enum Theme {
     private static let documentsColor = Color(red: 0x3c / 255, green: 0xb8 / 255, blue: 0xd9 / 255)
     private static let otherColor = Color(red: 0x8a / 255, green: 0x8a / 255, blue: 0x8a / 255)
 
-    static func components(for category: FileCategory) -> (CGFloat, CGFloat, CGFloat) {
-        switch category {
-        case .code:
-            return (0x3d / 255, 0x7a / 255, 0xe0 / 255)
-        case .images:
-            return (0x8b / 255, 0x5c / 255, 0xf6 / 255)
-        case .video:
-            return (0xe8 / 255, 0x5d / 255, 0x8c / 255)
-        case .audio:
-            return (0xe6 / 255, 0xc5 / 255, 0x3a / 255)
-        case .archives:
-            return (0x2f / 255, 0xbf / 255, 0x8a / 255)
-        case .documents:
-            return (0x3c / 255, 0xb8 / 255, 0xd9 / 255)
-        case .other:
-            return (0x8a / 255, 0x8a / 255, 0x8a / 255)
-        }
-    }
-
     static func color(for category: FileCategory) -> Color {
         switch category {
         case .code: codeColor
@@ -52,10 +42,6 @@ enum Theme {
         case .documents: documentsColor
         case .other: otherColor
         }
-    }
-
-    static func labelColor(for category: FileCategory) -> Color {
-        category == .other ? text.opacity(0.92) : labelInk.opacity(0.92)
     }
 }
 
@@ -80,27 +66,25 @@ struct QuietButtonStyle: ButtonStyle {
 }
 
 struct WindowChrome: NSViewRepresentable {
-    func makeNSView(context: Context) -> WindowChromeView {
+    func makeNSView(context: Context) -> NSView {
         WindowChromeView()
     }
 
-    func updateNSView(_ nsView: WindowChromeView, context: Context) {}
+    func updateNSView(_ nsView: NSView, context: Context) {}
 }
 
-/// Applies dark window chrome once when attached to a window instead of on every SwiftUI redraw.
-final class WindowChromeView: NSView {
-    private weak var configuredWindow: NSWindow?
+private final class WindowChromeView: NSView {
+    private static let darkBackground = NSColor(srgbRed: 0x0e / 255, green: 0x0e / 255, blue: 0x0e / 255, alpha: 1)
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        guard let window, window !== configuredWindow else { return }
-        configuredWindow = window
+        guard let window else { return }
         window.title = "StorageViewer"
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.styleMask.insert(.fullSizeContentView)
         window.isMovableByWindowBackground = true
         window.appearance = NSAppearance(named: .darkAqua)
-        window.backgroundColor = NSColor(srgbRed: 0x0e / 255, green: 0x0e / 255, blue: 0x0e / 255, alpha: 1)
+        window.backgroundColor = Self.darkBackground
     }
 }

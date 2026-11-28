@@ -27,133 +27,7 @@ public enum NameFilter {
         }
     }
 
-    /// Pre-parsed query so trimming and ASCII lowering happen once per search, not per file.
-    private struct PreparedQuery {
-        let trimmed: String
-        let asciiLower: [UInt8]
-        let isASCII: Bool
-        let isEmpty: Bool
-
-        init(_ raw: String) {
-            let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            self.trimmed = t
-            self.isEmpty = t.isEmpty
-            var bytes: [UInt8] = []
-            var ascii = true
-            bytes.reserveCapacity(t.utf8.count)
-            for b in t.utf8 {
-                if b >= 0x80 {
-                    ascii = false
-                    break
-                }
-                bytes.append((b >= 0x41 && b <= 0x5A) ? (b &+ 32) : b)
-            }
-            self.asciiLower = ascii ? bytes : []
-            self.isASCII = ascii
-        }
-
-        @inline(__always)
-        func matches(_ name: String) -> Bool {
-            if isEmpty { return true }
-            if isASCII {
-                var mutableName = name
-                let fast: Bool? = mutableName.withUTF8 { haystack in
-                    containsASCIIFolded(haystack: haystack, needle: asciiLower)
-                }
-                if let fast { return fast }
-            }
-            return name.range(of: trimmed, options: [.caseInsensitive, .diacriticInsensitive]) != nil
-        }
-    }
-
-    /// Returns `nil` if `haystack` contains any non-ASCII byte (caller falls back to Unicode diacritic matching).
-    @inline(__always)
-    private static func containsASCIIFolded(haystack: UnsafeBufferPointer<UInt8>, needle: [UInt8]) -> Bool? {
-        let hCount = haystack.count
-        let nCount = needle.count
-        if nCount == 0 { return true }
-
-        // First verify pure ASCII and fast-reject if haystack is shorter than needle.
-        // Note: a shorter UTF-8 string could still match if non-ASCII normalization applied,
-        // so check ASCII on every byte before returning false.
-        if hCount < nCount {
-            for i in 0..<hCount {
-                if haystack[i] >= 0x80 { return nil }
-            }
-            return false
-        }
-
-        let first = needle[0]
-        let limit = hCount - nCount
-        var i = 0
-        while i <= limit {
-            let raw = haystack[i]
-            if raw >= 0x80 { return nil }
-            let low = (raw >= 0x41 && raw <= 0x5A) ? (raw &+ 32) : raw
-            if low == first {
-                var matched = true
-                var j = 1
-                while j < nCount {
-                    let hr = haystack[i + j]
-                    if hr >= 0x80 { return nil }
-                    let hl = (hr >= 0x41 && hr <= 0x5A) ? (hr &+ 32) : hr
-                    if hl != needle[j] {
-                        matched = false
-                        break
-                    }
-                    j += 1
-                }
-                if matched { return true }
-            }
-            i += 1
-        }
-        // Check remaining tail bytes for non-ASCII so accented characters near the end fall back properly.
-        while i < hCount {
-            if haystack[i] >= 0x80 { return nil }
-            i += 1
-        }
-        return false
-    }
-
-    public static func matches(name: String, query: String) -> Bool {
-        PreparedQuery(query).matches(name)
-    }
-
-    /// Rows for the list. An empty query follows `expanded`. A query keeps a folder when any nested name matches, and shows that chain even if the folder is collapsed.
-    public static func listedRows(
-        children: [FileNode],
-        expanded: Set<UUID>,
-        query: String,
-        parentSize: Int64
-    ) -> [Row] {
-        let prepared = PreparedQuery(query)
-        if prepared.isEmpty {
-            return expandedRows(children: children, expanded: expanded, parentSize: parentSize)
-        }
-        return search(children: children, query: prepared.trimmed, parentSize: parentSize, rowLimit: nil).rows
-    }
-
-    /// Builds rows for the normal (unfiltered) tree following `expanded`.
-    public static func expandedRows(
-        children: [FileNode],
-        expanded: Set<UUID>,
-        parentSize: Int64
-    ) -> [Row] {
-        var rows: [Row] = []
-        rows.reserveCapacity(children.count)
-        func walk(_ nodes: [FileNode], depth: Int, parentSize: Int64) {
-            for node in nodes {
-                rows.append(Row(node: node, depth: depth, parentSize: parentSize))
-                guard node.isDirectory, expanded.contains(node.id) else { continue }
-                walk(node.children, depth: depth + 1, parentSize: node.byteSize)
-            }
-        }
-        walk(children, depth: 0, parentSize: parentSize)
-        return rows
-    }
-
-    /// Single-pass search producing both capped rows for the list and bright IDs for the map.
-    /// Supports early cancellation and optional row capping (keeping largest matches first).
+    /// Single-pass capped search returning the largest matching rows first, plus bright IDs and total top-level match count.
     public static func search(
         children: [FileNode],
         query: String,
@@ -161,11 +35,12 @@ public enum NameFilter {
         rowLimit: Int?,
         isCancelled: () -> Bool = { false }
     ) -> SearchResult {
-        let prepared = PreparedQuery(query)
-        guard !prepared.isEmpty else {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
             return SearchResult(rows: [], matchedTopCount: children.count, brightIDs: [], hasMore: false)
         }
 
+        let matcher = Matcher(trimmed: trimmed)
         var ids = Set<UUID>()
         var steps = 0
         var aborted = false
@@ -177,7 +52,7 @@ public enum NameFilter {
                 aborted = true
                 return false
             }
-            var hit = prepared.matches(node.name)
+            var hit = matcher.matches(node.name)
             if node.isDirectory {
                 for child in node.children {
                     if markHits(child) {
@@ -201,11 +76,7 @@ public enum NameFilter {
         }
 
         var rows: [Row] = []
-        if let rowLimit {
-            rows.reserveCapacity(min(rowLimit, ids.count))
-        } else {
-            rows.reserveCapacity(ids.count)
-        }
+        rows.reserveCapacity(rowLimit.map { min($0, ids.count) } ?? ids.count)
         var hasMore = false
 
         func collect(_ nodes: [FileNode], depth: Int, parentSize: Int64) {
@@ -231,12 +102,71 @@ public enum NameFilter {
         )
     }
 
+    public static func matches(name: String, query: String) -> Bool {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return true }
+        return Matcher(trimmed: trimmed).matches(name)
+    }
+
+    /// Rows for the list. An empty query follows `expanded`. A query keeps a folder when any nested name matches, and shows that chain even if the folder is collapsed.
+    public static func listedRows(
+        children: [FileNode],
+        expanded: Set<UUID>,
+        query: String,
+        parentSize: Int64
+    ) -> [Row] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        var rows: [Row] = []
+        if trimmed.isEmpty {
+            rows.reserveCapacity(children.count)
+            func walk(_ nodes: [FileNode], depth: Int, parentSize: Int64) {
+                for node in nodes {
+                    rows.append(Row(node: node, depth: depth, parentSize: parentSize))
+                    guard node.isDirectory, expanded.contains(node.id) else { continue }
+                    walk(node.children, depth: depth + 1, parentSize: node.byteSize)
+                }
+            }
+            walk(children, depth: 0, parentSize: parentSize)
+            return rows
+        }
+
+        let visible = hits(in: children, trimmedQuery: trimmed)
+        rows.reserveCapacity(visible.count)
+        func walk(_ nodes: [FileNode], depth: Int, parentSize: Int64) {
+            for node in nodes where visible.contains(node.id) {
+                rows.append(Row(node: node, depth: depth, parentSize: parentSize))
+                guard node.isDirectory else { continue }
+                walk(node.children, depth: depth + 1, parentSize: node.byteSize)
+            }
+        }
+        walk(children, depth: 0, parentSize: parentSize)
+        return rows
+    }
+
     /// The node itself, or a nested name, matches `query`. One walk.
     public static func hits(in nodes: [FileNode], query: String) -> Set<UUID> {
-        let prepared = PreparedQuery(query)
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return hits(in: nodes, trimmedQuery: trimmed)
+    }
+
+    private static func hits(in nodes: [FileNode], trimmedQuery: String) -> Set<UUID> {
         var ids = Set<UUID>()
+        if trimmedQuery.isEmpty {
+            func collectAll(_ node: FileNode) {
+                ids.insert(node.id)
+                if node.isDirectory {
+                    for child in node.children {
+                        collectAll(child)
+                    }
+                }
+            }
+            for node in nodes { collectAll(node) }
+            return ids
+        }
+
+        let matcher = Matcher(trimmed: trimmedQuery)
         func walk(_ node: FileNode) -> Bool {
-            var hit = prepared.matches(node.name)
+            var hit = matcher.matches(node.name)
             if node.isDirectory {
                 for child in node.children where walk(child) {
                     hit = true
@@ -249,5 +179,89 @@ public enum NameFilter {
             _ = walk(node)
         }
         return ids
+    }
+
+    /// Ids of `nodes` whose own name or any nested name matches `query`.
+    /// Stops descending a folder as soon as its name matches, so a map only
+    /// needs to know which blocks to keep bright, not every name below them.
+    public static func folderHits(in nodes: [FileNode], query: String) -> Set<UUID> {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return Set(nodes.map(\.id)) }
+        let matcher = Matcher(trimmed: trimmed)
+        func subtreeMatches(_ node: FileNode) -> Bool {
+            if matcher.matches(node.name) { return true }
+            guard node.isDirectory else { return false }
+            return node.children.contains { subtreeMatches($0) }
+        }
+        var ids = Set<UUID>()
+        for node in nodes where subtreeMatches(node) {
+            ids.insert(node.id)
+        }
+        return ids
+    }
+
+    /// Pre-lowercased ASCII needle for fast substring checks without ICU bridging,
+    /// falling back to Unicode case + diacritic-insensitive search for non-ASCII strings.
+    private struct Matcher {
+        let original: String
+        let asciiNeedle: [UInt8]?
+
+        init(trimmed: String) {
+            self.original = trimmed
+            var bytes: [UInt8] = []
+            bytes.reserveCapacity(trimmed.utf8.count)
+            var isPrintableASCII = true
+            for byte in trimmed.utf8 {
+                if byte < 0x20 || byte > 0x7E {
+                    isPrintableASCII = false
+                    break
+                }
+                bytes.append((byte >= 0x41 && byte <= 0x5A) ? (byte &+ 32) : byte)
+            }
+            self.asciiNeedle = isPrintableASCII ? bytes : nil
+        }
+
+        func matches(_ name: String) -> Bool {
+            guard let needle = asciiNeedle else {
+                return name.range(of: original, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+            }
+            let needleCount = needle.count
+            guard needleCount > 0 else { return true }
+
+            // Check if name is printable ASCII; if not, fall back so diacritic-insensitive matching works (e.g. "cafe" matches "café").
+            // `withUTF8` handles both inline small strings and heap-backed strings without allocating.
+            var copy = name
+            let fastResult: Bool? = copy.withUTF8 { hay in
+                for byte in hay where byte < 0x20 || byte > 0x7E {
+                    return nil
+                }
+                let hayCount = hay.count
+                guard hayCount >= needleCount else { return false }
+                let first = needle[0]
+                let limit = hayCount - needleCount
+                var i = 0
+                while i <= limit {
+                    var b = hay[i]
+                    if b >= 0x41 && b <= 0x5A { b &+= 32 }
+                    if b == first {
+                        var j = 1
+                        while j < needleCount {
+                            var hb = hay[i + j]
+                            if hb >= 0x41 && hb <= 0x5A { hb &+= 32 }
+                            if hb != needle[j] { break }
+                            j += 1
+                        }
+                        if j == needleCount { return true }
+                    }
+                    i += 1
+                }
+                return false
+            }
+
+            if let fastResult {
+                return fastResult
+            }
+            return name.range(of: original, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+        }
     }
 }

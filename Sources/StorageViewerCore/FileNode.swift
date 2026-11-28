@@ -18,26 +18,29 @@ public struct FileIdentity: Equatable, Sendable {
     }
 }
 
-/// Compact inline byte totals for the seven file categories.
-/// Avoids allocating a heap Dictionary for every file and folder.
-public struct CategoryMix: Equatable, Sendable {
-    public var code: Int64 = 0
-    public var images: Int64 = 0
-    public var video: Int64 = 0
-    public var audio: Int64 = 0
-    public var archives: Int64 = 0
-    public var documents: Int64 = 0
-    public var other: Int64 = 0
+/// Fixed-size per-category byte counts, avoiding per-node heap dictionary allocations.
+struct CategoryTotals: Equatable, Sendable {
+    var code: Int64 = 0
+    var images: Int64 = 0
+    var video: Int64 = 0
+    var audio: Int64 = 0
+    var archives: Int64 = 0
+    var documents: Int64 = 0
+    var other: Int64 = 0
 
-    public static let zero = CategoryMix()
+    init() {}
 
-    public init() {}
-
-    public init(single category: FileCategory, bytes: Int64) {
+    init(category: FileCategory, bytes: Int64) {
         self[category] = bytes
     }
 
-    public subscript(_ category: FileCategory) -> Int64 {
+    init(dictionary: [FileCategory: Int64]) {
+        for (kind, bytes) in dictionary {
+            self[kind] = bytes
+        }
+    }
+
+    subscript(_ category: FileCategory) -> Int64 {
         get {
             switch category {
             case .code: code
@@ -62,92 +65,81 @@ public struct CategoryMix: Equatable, Sendable {
         }
     }
 
-    public mutating func add(_ category: FileCategory, bytes: Int64) {
-        switch category {
-        case .code: code += bytes
-        case .images: images += bytes
-        case .video: video += bytes
-        case .audio: audio += bytes
-        case .archives: archives += bytes
-        case .documents: documents += bytes
-        case .other: other += bytes
-        }
+    mutating func add(_ other: CategoryTotals) {
+        code = saturatingAdd(code, other.code)
+        images = saturatingAdd(images, other.images)
+        video = saturatingAdd(video, other.video)
+        audio = saturatingAdd(audio, other.audio)
+        archives = saturatingAdd(archives, other.archives)
+        documents = saturatingAdd(documents, other.documents)
+        self.other = saturatingAdd(self.other, other.other)
     }
 
-    public mutating func add(_ other: CategoryMix) {
-        code += other.code
-        images += other.images
-        video += other.video
-        audio += other.audio
-        archives += other.archives
-        documents += other.documents
-        self.other += other.other
+    mutating func add(_ category: FileCategory, bytes: Int64) {
+        self[category] = saturatingAdd(self[category], bytes)
     }
 
-    public mutating func applyDelta(_ delta: CategoryMix) {
-        code = max(0, code + delta.code)
-        images = max(0, images + delta.images)
-        video = max(0, video + delta.video)
-        audio = max(0, audio + delta.audio)
-        archives = max(0, archives + delta.archives)
-        documents = max(0, documents + delta.documents)
-        other = max(0, other + delta.other)
+    mutating func applyDelta(_ delta: CategoryTotals) {
+        code = max(0, saturatingAdd(code, delta.code))
+        images = max(0, saturatingAdd(images, delta.images))
+        video = max(0, saturatingAdd(video, delta.video))
+        audio = max(0, saturatingAdd(audio, delta.audio))
+        archives = max(0, saturatingAdd(archives, delta.archives))
+        documents = max(0, saturatingAdd(documents, delta.documents))
+        other = max(0, saturatingAdd(other, delta.other))
     }
 
-    public var negated: CategoryMix {
-        var copy = CategoryMix()
-        copy.code = -code
-        copy.images = -images
-        copy.video = -video
-        copy.audio = -audio
-        copy.archives = -archives
-        copy.documents = -documents
-        copy.other = -other
+    func negated() -> CategoryTotals {
+        var copy = CategoryTotals()
+        copy.code = code == .min ? .max : -code
+        copy.images = images == .min ? .max : -images
+        copy.video = video == .min ? .max : -video
+        copy.audio = audio == .min ? .max : -audio
+        copy.archives = archives == .min ? .max : -archives
+        copy.documents = documents == .min ? .max : -documents
+        copy.other = other == .min ? .max : -other
         return copy
     }
 
-    public var dominantCategory: FileCategory {
+    var dominantCategory: FileCategory {
         var best = FileCategory.other
         var bestValue: Int64 = 0
-        if code > bestValue { bestValue = code; best = .code }
-        if images > bestValue { bestValue = images; best = .images }
-        if video > bestValue { bestValue = video; best = .video }
-        if audio > bestValue { bestValue = audio; best = .audio }
-        if archives > bestValue { bestValue = archives; best = .archives }
-        if documents > bestValue { bestValue = documents; best = .documents }
-        if other > bestValue { bestValue = other; best = .other }
+        for kind in FileCategory.allCases {
+            let value = self[kind]
+            if value > bestValue {
+                bestValue = value
+                best = kind
+            }
+        }
         return bestValue > 0 ? best : .other
     }
 
-    public func asDictionary() -> [FileCategory: Int64] {
-        var dict: [FileCategory: Int64] = [:]
-        if code != 0 { dict[.code] = code }
-        if images != 0 { dict[.images] = images }
-        if video != 0 { dict[.video] = video }
-        if audio != 0 { dict[.audio] = audio }
-        if archives != 0 { dict[.archives] = archives }
-        if documents != 0 { dict[.documents] = documents }
-        if other != 0 { dict[.other] = other }
-        return dict
-    }
-
-    public static func from(_ dict: [FileCategory: Int64]) -> CategoryMix {
-        var mix = CategoryMix()
-        for (kind, bytes) in dict {
-            mix[kind] = bytes
+    func toDictionary() -> [FileCategory: Int64] {
+        var mix: [FileCategory: Int64] = [:]
+        for kind in FileCategory.allCases {
+            let value = self[kind]
+            if value != 0 {
+                mix[kind] = value
+            }
         }
         return mix
     }
 }
 
-/// Directory-only metadata so leaf files (~90% of nodes) carry zero extra allocation.
-private final class DirectoryMeta {
-    var mix: CategoryMix
-    var fileCount: Int
+func saturatingAdd(_ lhs: Int64, _ rhs: Int64) -> Int64 {
+    let (result, overflow) = lhs.addingReportingOverflow(rhs)
+    if overflow {
+        return rhs >= 0 ? Int64.max : Int64.min
+    }
+    return result
+}
 
-    init(mix: CategoryMix = .zero, fileCount: Int = 0) {
-        self.mix = mix
-        self.fileCount = fileCount
+/// Compact heap box allocated only on directory nodes so leaf files stay small in cache.
+final class DirectoryTotals: @unchecked Sendable {
+    var totals: CategoryTotals
+
+    init(_ totals: CategoryTotals = CategoryTotals()) {
+        self.totals = totals
     }
 }
 
@@ -156,67 +148,36 @@ private final class DirectoryMeta {
 public final class FileNode: Identifiable, @unchecked Sendable {
     public let id: UUID
     public var name: String
-    public var byteSize: Int64
-    private var fileInode: UInt64
-    public var children: [FileNode]
-    private var directoryMeta: DirectoryMeta?
-    public internal(set) weak var parent: FileNode?
-    private var fileDevice: UInt32
     public let isDirectory: Bool
+    public var byteSize: Int64
     public var category: FileCategory
-    private var hasFileID: Bool
-
+    public var children: [FileNode]
     /// Nil when the scan could not read an identity. Edits then still use the path.
-    public var fileID: FileIdentity? {
-        get {
-            guard hasFileID else { return nil }
-            return FileIdentity(device: UInt64(fileDevice), inode: fileInode)
-        }
+    public var fileID: FileIdentity?
+    /// True for a folder that is the mount point of another volume. Its contents are not scanned.
+    public let isMount: Bool
+    public internal(set) weak var parent: FileNode?
+
+    private var directoryTotals: DirectoryTotals?
+
+    var categoryTotals: CategoryTotals {
+        get { directoryTotals?.totals ?? CategoryTotals() }
         set {
-            if let value = newValue {
-                fileDevice = UInt32(truncatingIfNeeded: value.device)
-                fileInode = value.inode
-                hasFileID = true
+            if let box = directoryTotals {
+                box.totals = newValue
             } else {
-                fileDevice = 0
-                fileInode = 0
-                hasFileID = false
+                directoryTotals = DirectoryTotals(newValue)
             }
         }
     }
 
-    /// Recursive count of non-directory files under this item (1 for a file itself).
-    public internal(set) var fileCount: Int {
-        get {
-            isDirectory ? (directoryMeta?.fileCount ?? 0) : 1
-        }
-        set {
-            if isDirectory {
-                if let meta = directoryMeta {
-                    meta.fileCount = newValue
-                } else {
-                    directoryMeta = DirectoryMeta(fileCount: newValue)
-                }
-            }
-        }
-    }
-
-    /// Compact inline category totals. Leaf files derive it without storing extra memory.
-    public internal(set) var categoryMix: CategoryMix {
-        get {
-            if isDirectory {
-                return directoryMeta?.mix ?? .zero
-            }
-            return CategoryMix(single: category, bytes: byteSize)
-        }
-        set {
-            if isDirectory {
-                if let meta = directoryMeta {
-                    meta.mix = newValue
-                } else {
-                    directoryMeta = DirectoryMeta(mix: newValue)
-                }
-            }
+    func applyCategoryDelta(_ delta: CategoryTotals) {
+        if let box = directoryTotals {
+            box.totals.applyDelta(delta)
+        } else {
+            var totals = CategoryTotals()
+            totals.applyDelta(delta)
+            directoryTotals = DirectoryTotals(totals)
         }
     }
 
@@ -224,15 +185,19 @@ public final class FileNode: Identifiable, @unchecked Sendable {
     public var subtreeMix: [FileCategory: Int64] {
         get {
             if isDirectory {
-                return (directoryMeta?.mix ?? .zero).asDictionary()
+                return directoryTotals?.totals.toDictionary() ?? [:]
             }
             return [category: byteSize]
         }
         set {
             if isDirectory {
-                categoryMix = CategoryMix.from(newValue)
+                categoryTotals = CategoryTotals(dictionary: newValue)
             }
         }
+    }
+
+    var effectiveTotals: CategoryTotals {
+        isDirectory ? categoryTotals : CategoryTotals(category: category, bytes: byteSize)
     }
 
     public init(
@@ -242,7 +207,8 @@ public final class FileNode: Identifiable, @unchecked Sendable {
         byteSize: Int64,
         category: FileCategory,
         children: [FileNode] = [],
-        fileID: FileIdentity? = nil
+        fileID: FileIdentity? = nil,
+        isMount: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -250,83 +216,63 @@ public final class FileNode: Identifiable, @unchecked Sendable {
         self.byteSize = byteSize
         self.category = category
         self.children = children
-        self.directoryMeta = isDirectory ? DirectoryMeta() : nil
-        if let fileID {
-            self.fileDevice = UInt32(truncatingIfNeeded: fileID.device)
-            self.fileInode = fileID.inode
-            self.hasFileID = true
-        } else {
-            self.fileDevice = 0
-            self.fileInode = 0
-            self.hasFileID = false
-        }
-    }
-
-    internal init(
-        id: UUID,
-        name: String,
-        isDirectory: Bool,
-        byteSize: Int64,
-        category: FileCategory,
-        children: [FileNode],
-        mix: CategoryMix,
-        fileCount: Int,
-        fileID: FileIdentity?
-    ) {
-        self.id = id
-        self.name = name
-        self.isDirectory = isDirectory
-        self.byteSize = byteSize
-        self.category = category
-        self.children = children
-        self.directoryMeta = isDirectory ? DirectoryMeta(mix: mix, fileCount: fileCount) : nil
-        if let fileID {
-            self.fileDevice = UInt32(truncatingIfNeeded: fileID.device)
-            self.fileInode = fileID.inode
-            self.hasFileID = true
-        } else {
-            self.fileDevice = 0
-            self.fileInode = 0
-            self.hasFileID = false
-        }
+        self.fileID = fileID
+        self.isMount = isMount
     }
 
     /// Parent links are weak, so they have to be wired after the root is retained.
     /// A weak reference formed inside `init` is dropped immediately.
     public func linkParents() {
         guard isDirectory else { return }
-        var mix = CategoryMix.zero
-        var files = 0
+        var totals = CategoryTotals()
         for child in children {
             child.parent = self
-            if child.isDirectory {
-                child.linkParents()
-                if let childMeta = child.directoryMeta {
-                    mix.add(childMeta.mix)
-                    files += childMeta.fileCount
-                }
+            child.linkParents()
+            totals.add(child.effectiveTotals)
+        }
+        categoryTotals = totals
+        category = totals.dominantCategory
+    }
+
+    public func sortChildren() {
+        children.sort { lhs, rhs in
+            if lhs.byteSize != rhs.byteSize { return lhs.byteSize > rhs.byteSize }
+            return lhs.name < rhs.name
+        }
+    }
+
+    /// Counts non-directory file nodes in this subtree iteratively.
+    public func fileCount() -> Int {
+        if !isDirectory { return 1 }
+        var total = 0
+        var stack: [FileNode] = children
+        while let node = stack.popLast() {
+            if node.isDirectory {
+                stack.append(contentsOf: node.children)
             } else {
-                mix.add(child.category, bytes: child.byteSize)
-                files += 1
+                total += 1
             }
         }
-        if let meta = directoryMeta {
-            meta.mix = mix
-            meta.fileCount = files
-        } else {
-            directoryMeta = DirectoryMeta(mix: mix, fileCount: files)
-        }
-        category = mix.dominantCategory
+        return total
     }
 
     public static func dominantCategory(_ mix: [FileCategory: Int64]) -> FileCategory {
-        CategoryMix.from(mix).dominantCategory
+        var best = FileCategory.other
+        var bestValue: Int64 = 0
+        for kind in FileCategory.allCases {
+            let value = mix[kind] ?? 0
+            if value > bestValue {
+                bestValue = value
+                best = kind
+            }
+        }
+        return bestValue > 0 ? best : .other
     }
 
     public func contains(_ other: FileNode) -> Bool {
         var cursor: FileNode? = other
         while let node = cursor {
-            if node.id == id { return true }
+            if node === self || node.id == id { return true }
             cursor = node.parent
         }
         return false

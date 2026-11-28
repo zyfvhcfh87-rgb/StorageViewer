@@ -51,17 +51,18 @@ private struct TickRing: View {
         let theta = -Double.pi / 2 + (Double(index) / Double(tickCount)) * 2 * Double.pi
         return (CGFloat(cos(theta)), CGFloat(sin(theta)))
     }
-    private static let dimColor = Color(red: 0x2c / 255, green: 0x2c / 255, blue: 0x2c / 255)
+    private static let inactiveColor = Color(red: 0x2c / 255, green: 0x2c / 255, blue: 0x2c / 255)
     private static let tailColor = Color(red: 0x1d / 255, green: 0x3d / 255, blue: 0x6e / 255)
     private static let midColor = Color(red: 0x2c / 255, green: 0x5e / 255, blue: 0xa8 / 255)
-    private static let strokeStyle = StrokeStyle(lineWidth: 2, lineCap: .round)
+    private static let tickStyle = StrokeStyle(lineWidth: 2, lineCap: .round)
 
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !animate)) { timeline in
-            let phase = animate
+            let rawPhase = animate
                 ? (0.36 + timeline.date.timeIntervalSinceReferenceDate / 1.6)
                     .truncatingRemainder(dividingBy: 1)
                 : 0.36
+            let phase = rawPhase < 0 ? rawPhase + 1 : rawPhase
             Canvas { context, size in
                 let ticks = Self.tickCount
                 let span = 0.27
@@ -73,42 +74,42 @@ private struct TickRing: View {
                 let count = Double(ticks) * span
                 let denom = max(1, count - 1)
 
-                // Batch all 72 ticks into 4 color paths instead of 72 separate stroke calls.
-                var dimPath = Path()
-                var tailPath = Path()
-                var midPath = Path()
-                var tipPath = Path()
+                var inactive = Path()
+                var tail = Path()
+                var mid = Path()
+                var head = Path()
 
                 for index in 0..<ticks {
                     var along = Double(index) - start
                     along.formTruncatingRemainder(dividingBy: Double(ticks))
                     if along < 0 { along += Double(ticks) }
+
                     let vec = Self.unitVectors[index]
                     let p0 = CGPoint(x: center.x + vec.dx * inner, y: center.y + vec.dy * inner)
                     let p1 = CGPoint(x: center.x + vec.dx * outer, y: center.y + vec.dy * outer)
 
                     if along >= count {
-                        dimPath.move(to: p0)
-                        dimPath.addLine(to: p1)
+                        inactive.move(to: p0)
+                        inactive.addLine(to: p1)
                     } else {
                         let t = along / denom
                         if t < 0.45 {
-                            tailPath.move(to: p0)
-                            tailPath.addLine(to: p1)
+                            tail.move(to: p0)
+                            tail.addLine(to: p1)
                         } else if t < 0.75 {
-                            midPath.move(to: p0)
-                            midPath.addLine(to: p1)
+                            mid.move(to: p0)
+                            mid.addLine(to: p1)
                         } else {
-                            tipPath.move(to: p0)
-                            tipPath.addLine(to: p1)
+                            head.move(to: p0)
+                            head.addLine(to: p1)
                         }
                     }
                 }
 
-                context.stroke(dimPath, with: .color(Self.dimColor), style: Self.strokeStyle)
-                context.stroke(tailPath, with: .color(Self.tailColor), style: Self.strokeStyle)
-                context.stroke(midPath, with: .color(Self.midColor), style: Self.strokeStyle)
-                context.stroke(tipPath, with: .color(Theme.accent), style: Self.strokeStyle)
+                context.stroke(inactive, with: .color(Self.inactiveColor), style: Self.tickStyle)
+                context.stroke(tail, with: .color(Self.tailColor), style: Self.tickStyle)
+                context.stroke(mid, with: .color(Self.midColor), style: Self.tickStyle)
+                context.stroke(head, with: .color(Theme.accent), style: Self.tickStyle)
             }
         }
         .accessibilityHidden(true)

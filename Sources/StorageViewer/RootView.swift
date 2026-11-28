@@ -10,19 +10,27 @@ struct RootView: View {
         FlatLayout(rawValue: layoutRaw) ?? .foundation
     }
 
+    private var layoutBinding: Binding<FlatLayout> {
+        Binding(
+            get: { layout },
+            set: { layoutRaw = $0.rawValue }
+        )
+    }
+
     var body: some View {
-        @Bindable var session = session
+        @Bindable var bindableSession = session
         VStack(spacing: 0) {
-            TopBar()
+            TopBar(layout: layoutBinding)
                 .padding(.leading, 78)
-                .padding(.trailing, 12)
-                .frame(height: 48)
-                .background(Theme.panel)
-            Rectangle().fill(Theme.border).frame(height: 1)
+                .padding(.trailing, 16)
+                .frame(height: 52)
+                .background(Theme.canvas)
+            Rectangle().fill(Theme.chromeHairline).frame(height: 1)
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(Theme.canvas)
+        .ignoresSafeArea(edges: .top)
         .preferredColorScheme(.dark)
         .background(WindowChrome())
         .onAppear {
@@ -35,17 +43,15 @@ struct RootView: View {
         .onChange(of: session.focusFilterTick) { _, _ in
             filterFocused = true
         }
-        .sheet(isPresented: Binding(
-            get: { session.renameTarget != nil },
-            set: { if !$0 { session.renameTarget = nil } }
-        )) {
-            if let node = session.renameTarget {
-                RenameSheet(original: node.name) {
+        .sheet(item: $bindableSession.renameTarget) { node in
+            RenameSheet(original: node.name) {
+                session.renameTarget = nil
+            } onSave: { name in
+                let error = session.commitRename(node, to: name)
+                if error == nil {
                     session.renameTarget = nil
-                } onSave: { name in
-                    session.commitRename(node, to: name)
-                    if session.treeError == nil { session.renameTarget = nil }
                 }
+                return error
             }
         }
         .alert(
@@ -106,50 +112,59 @@ struct RootView: View {
 
 private struct TopBar: View {
     @Environment(ScanSession.self) private var session
-    @AppStorage(FlatLayout.storageKey) private var layoutRaw = FlatLayout.foundation.rawValue
-
-    private var layout: Binding<FlatLayout> {
-        Binding(
-            get: { FlatLayout(rawValue: layoutRaw) ?? .foundation },
-            set: { layoutRaw = $0.rawValue }
-        )
-    }
+    @Binding var layout: FlatLayout
 
     var body: some View {
-        HStack(spacing: 10) {
+        let canRescan = session.phase != .scanning && session.rootURL != nil
+        HStack(spacing: 14) {
             Text("StorageViewer")
-                .font(.system(size: 12, weight: .semibold))
+                .font(.custom("Avenir Next", size: 15).weight(.semibold))
+                .tracking(-0.6)
                 .foregroundStyle(Theme.text)
                 .lineLimit(1)
                 .fixedSize()
-            Rectangle()
-                .fill(Theme.border)
-                .frame(width: 1, height: 14)
-            LayoutPicker(layout: layout)
+            LayoutPicker(layout: $layout)
             OpenMenu()
-            if let path = session.rootURL?.path {
-                Text(path)
-                    .font(.system(size: 11))
-                    .foregroundStyle(Theme.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .frame(maxWidth: 280, alignment: .leading)
-            }
-            Spacer(minLength: 8)
+            Spacer(minLength: 12)
             if session.phase != .empty, session.phase != .scanning {
                 Text(session.statusLine)
-                    .font(.system(size: 11))
-                    .foregroundStyle(Theme.secondary)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(Theme.chromeMuted)
                     .monospacedDigit()
                     .lineLimit(1)
+                    .layoutPriority(-1)
             }
-            if session.phase != .scanning, session.rootURL != nil {
-                Button("Scan") { session.rescan() }
-                    .buttonStyle(QuietButtonStyle())
+            if canRescan {
+                ChromeButton(title: "Scan", prominent: true) { session.rescan() }
             }
-            Button("Choose") { session.chooseFolder() }
-                .buttonStyle(QuietButtonStyle())
+            ChromeButton(title: "Choose", prominent: !canRescan) { session.chooseFolder() }
         }
+    }
+}
+
+private struct ChromeButton: View {
+    var title: String
+    var prominent: Bool
+    var action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(prominent ? Theme.chromeInk : Theme.text)
+                .padding(.horizontal, 12)
+                .frame(height: 28)
+                .background {
+                    Capsule().fill(prominent ? Theme.chromeWhite : (hovered ? Theme.chromeHover : Color.clear))
+                }
+                .overlay {
+                    Capsule().strokeBorder(prominent ? Color.clear : Theme.chromeStroke, lineWidth: 1)
+                }
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
     }
 }
 
@@ -164,17 +179,45 @@ private struct OpenMenu: View {
             Divider()
             Button("Choose Folder…") { session.chooseFolder() }
         } label: {
-            HStack(spacing: 4) {
-                Text(session.rootTitle)
-                    .lineLimit(1)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 8, weight: .bold))
-            }
-            .font(.system(size: 12))
-            .foregroundStyle(Theme.text)
+            crumb
+                .lineLimit(1)
         }
         .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
         .fixedSize()
+        .help(session.rootURL?.path ?? "Open a folder")
+    }
+
+    private var crumb: Text {
+        let mark = Text(" \(Image(systemName: "chevron.down"))")
+            .font(.system(size: 8, weight: .semibold))
+            .foregroundStyle(Theme.chromeFaint)
+        if let url = session.rootURL {
+            let leaf = Text(session.rootTitle)
+                .font(.system(size: 12, weight: .medium, design: .monospaced))
+                .foregroundStyle(Theme.text)
+            if let parent = parentTitle(for: url) {
+                let head = Text(parent)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(Theme.chromeMuted)
+                let slash = Text(" / ")
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(Theme.chromeFaint)
+                return head + slash + leaf + mark
+            }
+            return leaf + mark
+        }
+        return Text("Open")
+            .font(.system(size: 12, design: .monospaced))
+            .foregroundStyle(Theme.chromeMuted) + mark
+    }
+
+    private func parentTitle(for url: URL) -> String? {
+        let parent = url.deletingLastPathComponent()
+        if parent.path == "/" || parent.path == url.path { return nil }
+        let name = parent.lastPathComponent
+        if name.isEmpty || name == "/" { return nil }
+        return name
     }
 }
 
@@ -197,9 +240,11 @@ private struct ResultsView: View {
             }
             BreadcrumbBar()
             Rectangle().fill(Theme.border).frame(height: 1)
-            arrangement
-                .accessibilityIdentifier("flat-layout")
-                .accessibilityValue(layout.rawValue)
+            CossArrangement(layout: layout) {
+                map
+            } list: {
+                list
+            }
             Rectangle().fill(Theme.border).frame(height: 1)
             Footer(filterFocused: filterFocused)
                 .frame(height: 36)
@@ -207,30 +252,18 @@ private struct ResultsView: View {
         }
     }
 
-    private var arrangement: some View {
-        CossArrangement(layout: layout) {
-            map
-        } list: {
-            list
-        }
-    }
-
     @ViewBuilder
     private var list: some View {
         if let root = session.root {
             LargestListView(
-                rows: session.listRows,
-                headerCountText: session.listHeaderCountText,
-                isEmptyFolder: root.children.isEmpty,
+                root: root,
                 expanded: session.expanded,
-                rootSize: root.byteSize,
+                filter: session.filter,
                 selection: session.selection,
                 scrollToken: session.listScrollToken,
-                hasMore: session.filterHasMore,
-                isFiltering: session.isFiltering,
+                revision: session.treeRevision,
                 onSelect: { session.selectFromList($0) },
-                onToggle: { session.toggleDisclosure($0) },
-                onShowMore: { session.showMoreFilterResults() }
+                onToggle: { session.toggleDisclosure($0) }
             )
         }
     }
@@ -241,7 +274,7 @@ private struct ResultsView: View {
             TreemapView(
                 folder: current,
                 selection: session.selection,
-                brightIDs: session.filterBrightIDs,
+                filter: session.filter,
                 onSelect: { session.selectFromMap($0) },
                 onZoom: { session.zoom($0) },
                 onHover: { session.hover($0) },
@@ -256,6 +289,8 @@ private struct BreadcrumbBar: View {
     @Environment(ScanSession.self) private var session
 
     var body: some View {
+        let _ = session.treeRevision
+        let chain = session.chain
         HStack(spacing: 0) {
             HistoryButton(
                 systemName: "chevron.left",
@@ -275,7 +310,6 @@ private struct BreadcrumbBar: View {
                 .padding(.horizontal, 8)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 0) {
-                    let chain = session.chain
                     ForEach(Array(chain.enumerated()), id: \.element.id) { index, node in
                         if index > 0 {
                             Text(" / ")
@@ -298,7 +332,7 @@ private struct BreadcrumbBar: View {
             }
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("breadcrumb")
-            .accessibilityValue(session.chain.map(\.name).joined(separator: " / "))
+            .accessibilityValue(chain.map(\.name).joined(separator: " / "))
         }
         .padding(.leading, 8)
         .frame(height: 30)
@@ -332,7 +366,7 @@ private struct Footer: View {
     var filterFocused: FocusState<Bool>.Binding
 
     var body: some View {
-        @Bindable var session = session
+        @Bindable var bindableSession = session
         HStack(spacing: 12) {
             Text(session.footerText)
                 .font(.system(size: 11))
@@ -341,7 +375,7 @@ private struct Footer: View {
                 .truncationMode(.middle)
                 .frame(maxWidth: .infinity, alignment: .leading)
             Legend()
-            FilterField(text: $session.filter, focused: filterFocused)
+            FilterField(text: $bindableSession.filter, focused: filterFocused)
         }
         .padding(.horizontal, 10)
     }
@@ -379,6 +413,17 @@ private struct FilterField: View {
                 .font(.system(size: 12))
                 .foregroundStyle(Theme.text)
                 .focused(focused)
+            if !text.isEmpty {
+                Button {
+                    text = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear filter")
+            }
         }
         .padding(.horizontal, 8)
         .frame(width: 188, height: 24)
@@ -479,4 +524,3 @@ private struct MessageState: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
-

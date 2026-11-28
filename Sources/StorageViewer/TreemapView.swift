@@ -1,12 +1,11 @@
 import AppKit
-import CoreGraphics
 import StorageViewerCore
 import SwiftUI
 
 struct TreemapView: View {
     var folder: FileNode
     var selection: UUID?
-    var brightIDs: Set<UUID>?
+    var filter: String
     var onSelect: (FileNode) -> Void
     var onZoom: (FileNode) -> Void
     var onHover: (FileNode?) -> Void
@@ -15,76 +14,116 @@ struct TreemapView: View {
 
     @State private var settled: FileNode?
     @State private var flight: Flight?
-    @State private var flightEndTask: Task<Void, Never>?
+    @State private var progress: CGFloat = 1
+    @State private var playback = ZoomPlayback()
     @State private var layouts = LayoutMemo()
+    @State private var hitCache = HitCache()
+    @State private var textCache = TextCache()
+    @State private var hoveredID: UUID?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         GeometryReader { geo in
-            TimelineView(.animation(paused: flight == nil)) { _ in
-                let progress = currentProgress()
-                let snapshot = picture(in: geo.size, progress: progress)
-                ZStack {
-                    TreemapBaseCanvas(snapshot: snapshot, selection: selection)
-                    TreemapHoverOverlay(snapshot: snapshot, selection: selection)
-                    if folder.byteSize == 0, snapshot.siblingOpacity < 0.2 {
-                        Text(folder.children.isEmpty ? "This folder is empty." : "These items are 0 bytes.")
-                            .font(.system(size: 12))
-                            .foregroundStyle(Theme.secondary)
-                            .opacity(Double(1 - snapshot.siblingOpacity))
+            let snapshot = picture(in: geo.size)
+            let renderKey = BaseRenderKey(
+                folderID: folder.id,
+                flightFromID: flight?.from.id,
+                flightToID: flight?.to.id,
+                progress: progress,
+                selection: selection,
+                filter: filter,
+                revision: revision,
+                width: geo.size.width,
+                height: geo.size.height
+            )
+            ZStack {
+                BaseTreemapCanvas(
+                    renderKey: renderKey,
+                    snapshot: snapshot,
+                    selection: selection,
+                    revision: revision,
+                    textCache: textCache
+                )
+                .equatable()
+                .allowsHitTesting(false)
+
+                HoverWaveOverlay(
+                    snapshot: snapshot,
+                    folderID: folder.id,
+                    hovered: effectiveHovered,
+                    selection: selection,
+                    revision: revision,
+                    reduceMotion: reduceMotion,
+                    textCache: textCache
+                )
+                .allowsHitTesting(false)
+
+                if snapshot.children.isEmpty, snapshot.siblingOpacity < 0.2 {
+                    Text(folder.children.isEmpty ? "This folder is empty." : "These items are 0 bytes.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.secondary)
+                        .opacity(Double(1 - snapshot.siblingOpacity))
+                }
+            }
+            .contentShape(Rectangle())
+            .gesture(
+                SpatialTapGesture().onEnded { event in
+                    guard let node = hit(event.location, in: snapshot) else { return }
+                    if node.isDirectory {
+                        onZoom(node)
+                    } else {
+                        onSelect(node)
                     }
                 }
-                .contentShape(Rectangle())
-                .gesture(
-                    SpatialTapGesture().onEnded { event in
-                        guard let node = hit(event.location, in: snapshot) else { return }
-                        if node.isDirectory {
-                            onZoom(node)
-                        } else {
-                            onSelect(node)
-                        }
+            )
+            .onContinuousHover { phase in
+                switch phase {
+                case .active(let location):
+                    let node = hit(location, in: snapshot)
+                    let nextID = node?.id
+                    if hoveredID != nextID {
+                        hoveredID = nextID
+                        onHover(node)
                     }
-                )
-                .onContinuousHover { phase in
-                    switch phase {
-                    case .active(let location):
-                        onHover(hit(location, in: snapshot))
-                    case .ended:
+                case .ended:
+                    if hoveredID != nil {
+                        hoveredID = nil
                         onHover(nil)
                     }
                 }
-                .background(
-                    TreemapMenuCatcher { [snapshot] point in
-                        hit(point, in: snapshot)
-                    } menu: { node in
-                        contextMenu(node)
-                    }
-                )
             }
             .accessibilityIdentifier("treemap")
             .accessibilityLabel("Map of \(folder.name)")
+            .background(
+                TreemapMenuCatcher { [snapshot] point in
+                    hit(point, in: snapshot)
+                } menu: { node in
+                    contextMenu(node)
+                }
+            )
         }
         .onAppear {
             if settled == nil { settled = folder }
         }
+        .onDisappear {
+            playback.stop()
+            hoveredID = nil
+        }
         .onChange(of: folder.id) { _, _ in
+            hoveredID = nil
             beginFlight(to: folder)
         }
-        .onDisappear {
-            flightEndTask?.cancel()
-            flightEndTask = nil
+        .onChange(of: revision) { _, _ in
+            hoveredID = nil
         }
     }
 
-    private func currentProgress() -> CGFloat {
-        guard let flight else { return 1 }
-        let raw = min(1, max(0, (CACurrentMediaTime() - flight.startTime) / Flight.duration))
-        let eased = 1 - pow(1 - raw, 3)
-        return CGFloat(eased)
+    private var effectiveHovered: UUID? {
+        guard let hoveredID, hoveredID != selection else { return nil }
+        return hoveredID
     }
 
     private func beginFlight(to destination: FileNode) {
-        flightEndTask?.cancel()
-        flightEndTask = nil
         let origin = flight?.to ?? settled ?? destination
         guard origin.id != destination.id else {
             settled = destination
@@ -92,22 +131,27 @@ struct TreemapView: View {
             return
         }
         let mode = ZoomMode.between(origin, destination)
-        let target = destination.id
         var reset = Transaction()
         reset.disablesAnimations = true
         withTransaction(reset) {
-            flight = Flight(from: origin, to: destination, mode: mode, startTime: CACurrentMediaTime())
+            progress = 0
+            flight = Flight(from: origin, to: destination, mode: mode)
         }
-        flightEndTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(Int((Flight.duration * 1000).rounded()) + 16))
-            guard !Task.isCancelled, flight?.to.id == target else { return }
-            settled = destination
-            flight = nil
+        let target = destination.id
+        playback.play { [destination] eased in
+            guard flight?.to.id == target else { return false }
+            progress = eased
+            if eased >= 1 {
+                settled = destination
+                flight = nil
+            }
+            return true
         }
     }
 
-    private func picture(in size: CGSize, progress: CGFloat) -> TreemapPicture {
+    private func picture(in size: CGSize) -> TreemapPicture {
         let canvas = CGRect(origin: .zero, size: size)
+        let bright = brightIDs()
         guard size.width > 1, size.height > 1 else {
             return TreemapPicture(siblings: [], children: [], plate: nil, plateOpacity: 0, siblingOpacity: 0, childOpacity: 1)
         }
@@ -119,7 +163,7 @@ struct TreemapView: View {
                 plateOpacity: 0,
                 siblingOpacity: 0,
                 childOpacity: 1
-            ), bright: brightIDs)
+            ), bright: bright)
         }
         let t = min(1, max(0, progress))
         switch flight.mode {
@@ -131,11 +175,11 @@ struct TreemapView: View {
                 plateOpacity: 0,
                 siblingOpacity: 1 - t,
                 childOpacity: t
-            ), bright: brightIDs)
+            ), bright: bright)
         case .zoomIn:
-            return finish(zoomPicture(parent: flight.from, child: flight.to, t: t, canvas: canvas), bright: brightIDs)
+            return finish(zoomPicture(parent: flight.from, child: flight.to, t: t, canvas: canvas), bright: bright)
         case .zoomOut:
-            return finish(zoomPicture(parent: flight.to, child: flight.from, t: 1 - t, canvas: canvas), bright: brightIDs)
+            return finish(zoomPicture(parent: flight.to, child: flight.from, t: 1 - t, canvas: canvas), bright: bright)
         }
     }
 
@@ -143,6 +187,33 @@ struct TreemapView: View {
         var shot = shot
         shot.bright = bright
         return shot
+    }
+
+    /// Folders whose blocks are on screen. A block stays bright when a nested name matches.
+    private func brightIDs() -> Set<UUID>? {
+        let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return nil }
+        let folders: [FileNode]
+        if let flight {
+            switch flight.mode {
+            case .zoomIn:
+                folders = [flight.from]
+            case .zoomOut:
+                folders = [flight.to]
+            case .crossfade:
+                folders = [flight.from, flight.to]
+            }
+        } else {
+            folders = [folder]
+        }
+        let key = HitKey(revision: revision, query: query, folderIDs: folders.map(\.id))
+        return hitCache.lookup(key) {
+            var ids = Set<UUID>()
+            for item in folders {
+                ids.formUnion(NameFilter.folderHits(in: item.children, query: query))
+            }
+            return ids
+        }
     }
 
     private func zoomPicture(parent: FileNode, child: FileNode, t: CGFloat, canvas: CGRect) -> TreemapPicture {
@@ -179,22 +250,21 @@ struct TreemapView: View {
     private func blocks(_ nodes: [FileNode], owner: UUID, in canvas: CGRect) -> [PlacedBlock] {
         layouts.blocks(owner: owner, size: canvas.size, revision: revision) {
             let placed = TreemapLayout.layoutNodes(nodes, in: canvas)
-            var blocks: [PlacedBlock] = []
-            blocks.reserveCapacity(min(placed.count, 512))
+            var result: [PlacedBlock] = []
+            result.reserveCapacity(min(placed.count, 512))
             for item in placed {
                 let rect = item.rect
-                // Skip sub-pixel slivers that cannot be painted or clicked.
                 guard rect.width > 0.4, rect.height > 0.4 else { continue }
-                let pad = paddedRect(rect)
-                let needsLabel = pad.width > 44 && pad.height > 14
-                blocks.append(PlacedBlock(
+                let pad = padded(rect)
+                let measure = pad.width > 44 && pad.height > 14 ? LabelMeasure(node: item.node) : nil
+                result.append(PlacedBlock(
                     node: item.node,
                     rect: rect,
                     tone: BlockTone(node: item.node),
-                    measure: needsLabel ? LabelMeasure(node: item.node) : nil
+                    measure: measure
                 ))
             }
-            return blocks
+            return result
         }
     }
 
@@ -207,26 +277,50 @@ struct TreemapView: View {
         }
         return picture.children.last(where: { $0.rect.contains(point) })?.node
     }
+
+    private func padded(_ rect: CGRect) -> CGRect {
+        paddedBlockRect(rect)
+    }
 }
 
-/// Renders all blocks, GPU-tiled patterns, selection border, and labels.
-/// Does NOT read hover state so mouse movement never triggers a full map repaint.
-private struct TreemapBaseCanvas: View {
+private struct BaseRenderKey: Equatable {
+    var folderID: UUID
+    var flightFromID: UUID?
+    var flightToID: UUID?
+    var progress: CGFloat
+    var selection: UUID?
+    var filter: String
+    var revision: Int
+    var width: CGFloat
+    var height: CGFloat
+}
+
+/// Static treemap layer (fills, BlockPattern masks, selection stroke, labels).
+/// Equatable on `renderKey` (which intentionally excludes `hovered`), so moving
+/// the cursor or running the 60 fps hover overlay never redraws the base map.
+private struct BaseTreemapCanvas: View, Equatable {
+    var renderKey: BaseRenderKey
     var snapshot: TreemapPicture
     var selection: UUID?
+    var revision: Int
+    var textCache: TextCache
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.renderKey == rhs.renderKey
+    }
 
     var body: some View {
         Canvas { context, _ in
-            draw(snapshot, selection: selection, in: context)
+            drawBase(snapshot, in: context)
         }
     }
 
-    private func draw(_ picture: TreemapPicture, selection: UUID?, in context: GraphicsContext) {
+    private func drawBase(_ picture: TreemapPicture, in context: GraphicsContext) {
         for block in picture.siblings {
             fill(block, opacity: picture.siblingOpacity, bright: picture.bright, in: context)
         }
         if let plate = picture.plate, picture.plateOpacity > 0.01, let color = picture.plateColor {
-            let rect = paddedRect(plate)
+            let rect = paddedBlockRect(plate)
             let path = Path(roundedRect: rect, cornerRadius: min(2, rect.height / 2))
             context.fill(path, with: .color(color.opacity(picture.plateOpacity)))
         }
@@ -235,25 +329,24 @@ private struct TreemapBaseCanvas: View {
         }
         if picture.siblingOpacity > 0.4 {
             for block in picture.siblings {
-                strokeSelectionAndLabel(block, opacity: picture.siblingOpacity, bright: picture.bright, selection: selection, in: context)
+                strokeSelectionAndLabel(block, opacity: picture.siblingOpacity, bright: picture.bright, in: context)
             }
         }
         if picture.childOpacity > 0.72 {
             for block in picture.children {
-                strokeSelectionAndLabel(block, opacity: picture.childOpacity, bright: picture.bright, selection: selection, in: context)
+                strokeSelectionAndLabel(block, opacity: picture.childOpacity, bright: picture.bright, in: context)
             }
         }
     }
 
     private func fill(_ block: PlacedBlock, opacity: CGFloat, bright: Set<UUID>?, in context: GraphicsContext) {
-        let rect = paddedRect(block.rect)
+        let rect = paddedBlockRect(block.rect)
         guard rect.width > 0.4, rect.height > 0.4, opacity > 0.01 else { return }
-        let isDimmed = dimmed(block.node, bright: bright)
-        let strength = (isDimmed ? 0.16 : 1) * opacity
+        let dimmed = isBlockDimmed(block.node, bright: bright)
+        let strength = (dimmed ? 0.16 : 1) * opacity
         let path = Path(rect)
         context.fill(path, with: .color(Theme.color(for: block.node.category).opacity(strength)))
-
-        if !isDimmed, rect.width > 16, rect.height > 16, opacity > 0.4 {
+        if !dimmed, rect.width > 16, rect.height > 16, opacity > 0.4 {
             let tile = PatternTileBank.tile(for: block.tone.grain.pattern, light: block.tone.lightMark)
             let origin = CGPoint(
                 x: rect.minX + block.tone.grain.phaseX,
@@ -273,12 +366,11 @@ private struct TreemapBaseCanvas: View {
         _ block: PlacedBlock,
         opacity: CGFloat,
         bright: Set<UUID>?,
-        selection: UUID?,
         in context: GraphicsContext
     ) {
-        let rect = paddedRect(block.rect)
+        let rect = paddedBlockRect(block.rect)
         guard rect.width > 2, rect.height > 2 else { return }
-        let isDimmed = dimmed(block.node, bright: bright)
+        let dimmed = isBlockDimmed(block.node, bright: bright)
         let selected = block.node.id == selection
         if selected {
             context.stroke(
@@ -287,79 +379,423 @@ private struct TreemapBaseCanvas: View {
                 lineWidth: 2
             )
         }
-        guard !isDimmed, rect.width > 44, rect.height > 14, opacity > 0.8 else { return }
-        let measure = block.measure ?? LabelMeasure(node: block.node)
-        var clipped = context
-        clipped.clip(to: Path(rect.insetBy(dx: 2, dy: 1)))
-        let ink = (selected ? Theme.onSelection : Theme.text).opacity(opacity)
-        let showsSize = rect.height > 28 && rect.width > 72
-        if let plate = labelPlate(in: rect, measure: measure, showsSize: showsSize) {
-            paintLabelBacking(selected: selected, plate: plate, opacity: opacity, on: &clipped)
-        }
-        clipped.draw(
-            Text(block.node.name).font(.system(size: 10, weight: .medium)).foregroundColor(ink),
-            at: CGPoint(x: rect.minX + 5, y: rect.minY + 9),
-            anchor: .leading
+        drawBlockLabel(
+            block,
+            rect: rect,
+            selected: selected,
+            dimmed: dimmed,
+            opacity: opacity,
+            revision: revision,
+            textCache: textCache,
+            in: context
         )
-        if showsSize {
-            clipped.draw(
-                Text(measure.sizeText).font(.system(size: 10)).foregroundColor(ink.opacity(0.78)),
-                at: CGPoint(x: rect.minX + 5, y: rect.minY + 21),
-                anchor: .leading
+    }
+}
+
+/// Lightweight overlay that animates ONLY the hovered block (and any smoothly fading trail)
+/// at 60 fps using zero-blur vector ribbons, then replays that block's label on top.
+/// Unmounts `TimelineView` completely when idle for 0% CPU at rest.
+private struct HoverWaveOverlay: View {
+    var snapshot: TreemapPicture
+    var folderID: UUID
+    var hovered: UUID?
+    var selection: UUID?
+    var revision: Int
+    var reduceMotion: Bool
+    var textCache: TextCache
+
+    @State private var animator = HoverAnimator()
+    @State private var running = false
+
+    var body: some View {
+        ZStack {
+            Color.clear
+            if reduceMotion {
+                if let hovered {
+                    Canvas { context, _ in
+                        drawStaticHover(id: hovered, in: context)
+                    }
+                }
+            } else if running {
+                TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { timeline in
+                    let now = timeline.date.timeIntervalSinceReferenceDate
+                    Canvas { context, _ in
+                        animator.advance(to: now)
+                        drawAnimatedHovers(at: now, in: context)
+                        if animator.isIdle {
+                            DispatchQueue.main.async {
+                                if animator.isIdle {
+                                    running = false
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .onAppear { syncTarget() }
+        .onDisappear {
+            animator.reset()
+            running = false
+        }
+        .onChange(of: folderID) { _, _ in
+            animator.reset()
+            running = false
+        }
+        .onChange(of: hovered) { _, _ in
+            syncTarget()
+        }
+        .onChange(of: reduceMotion) { _, reduced in
+            if reduced {
+                running = false
+            } else {
+                syncTarget()
+            }
+        }
+    }
+
+    private func syncTarget() {
+        let now = Date().timeIntervalSinceReferenceDate
+        animator.setHovered(hovered, at: now)
+        if !reduceMotion, (hovered != nil || !animator.isIdle) {
+            running = true
+        }
+    }
+
+    private func drawStaticHover(id: UUID, in context: GraphicsContext) {
+        if snapshot.siblingOpacity > 0.4,
+           let block = snapshot.siblings.first(where: { $0.node.id == id }) {
+            paintHoverAndLabel(block, opacity: snapshot.siblingOpacity, intensity: 1, elapsed: 0, animate: false, in: context)
+        }
+        if snapshot.childOpacity > 0.72,
+           let block = snapshot.children.first(where: { $0.node.id == id }) {
+            paintHoverAndLabel(block, opacity: snapshot.childOpacity, intensity: 1, elapsed: 0, animate: false, in: context)
+        }
+    }
+
+    private func drawAnimatedHovers(at now: Double, in context: GraphicsContext) {
+        let ids = animator.activeIDs
+        guard !ids.isEmpty else { return }
+        if snapshot.siblingOpacity > 0.4 {
+            for id in ids {
+                guard let state = animator.state(for: id, at: now),
+                      let block = snapshot.siblings.first(where: { $0.node.id == id })
+                else { continue }
+                paintHoverAndLabel(
+                    block,
+                    opacity: snapshot.siblingOpacity,
+                    intensity: state.intensity,
+                    elapsed: state.elapsed,
+                    animate: true,
+                    in: context
+                )
+            }
+        }
+        if snapshot.childOpacity > 0.72 {
+            for id in ids {
+                guard let state = animator.state(for: id, at: now),
+                      let block = snapshot.children.first(where: { $0.node.id == id })
+                else { continue }
+                paintHoverAndLabel(
+                    block,
+                    opacity: snapshot.childOpacity,
+                    intensity: state.intensity,
+                    elapsed: state.elapsed,
+                    animate: true,
+                    in: context
+                )
+            }
+        }
+    }
+
+    private func paintHoverAndLabel(
+        _ block: PlacedBlock,
+        opacity: CGFloat,
+        intensity: CGFloat,
+        elapsed: Double,
+        animate: Bool,
+        in context: GraphicsContext
+    ) {
+        guard block.node.id != selection else { return }
+        let dimmed = isBlockDimmed(block.node, bright: snapshot.bright)
+        guard !dimmed else { return }
+        let rect = paddedBlockRect(block.rect)
+        guard rect.width > 2, rect.height > 2 else { return }
+        paintHover(
+            block: block,
+            rect: rect,
+            intensity: intensity,
+            elapsed: elapsed,
+            animate: animate,
+            opacity: opacity,
+            in: context
+        )
+        drawBlockLabel(
+            block,
+            rect: rect,
+            selected: false,
+            dimmed: false,
+            opacity: opacity,
+            revision: revision,
+            textCache: textCache,
+            in: context
+        )
+    }
+
+    /// Zero-blur, pure-vector COSS hover surface + soft feathered inward-flowing waves.
+    /// Uses layered translucent ribbons with `.plusLighter` blend mode directly on the context
+    /// (zero offscreen bitmaps, zero Gaussian blur filters -> sub-millisecond 60 fps).
+    private func paintHover(
+        block: PlacedBlock,
+        rect: CGRect,
+        intensity: CGFloat,
+        elapsed: Double,
+        animate: Bool,
+        opacity: CGFloat,
+        in context: GraphicsContext
+    ) {
+        let alpha = intensity * opacity
+        guard alpha > 0.01 else { return }
+
+        let minDim = min(rect.width, rect.height)
+        let lightScale = hoverLightScale(for: block.node.category)
+        let rimPulse = animate ? HoverWaveField.rimPulse(elapsed: elapsed) : 0
+        let clipPath = Path(rect)
+
+        var clipped = context
+        clipped.clip(to: clipPath)
+
+        // 1. Subtle COSS top-down surface sheen (rich saturation, no milky washout).
+        let tinyShimmer: CGFloat = (animate && minDim < HoverWaveField.minimumWaveDimension) ? 0.04 * rimPulse : 0
+        let sheen = GraphicsContext.Shading.linearGradient(
+            Gradient(stops: [
+                .init(color: Color.white.opacity((0.08 + tinyShimmer) * lightScale * alpha), location: 0.0),
+                .init(color: Color.white.opacity((0.02 + tinyShimmer * 0.5) * lightScale * alpha), location: 0.45),
+                .init(color: Color.black.opacity(0.03 * alpha), location: 1.0),
+            ]),
+            startPoint: CGPoint(x: rect.midX, y: rect.minY),
+            endPoint: CGPoint(x: rect.midX, y: rect.maxY)
+        )
+        clipped.fill(clipPath, with: sheen)
+
+        // 2. Feathered inner perimeter glow (3 clipped concentric ribbons, zero blur).
+        if minDim > 8 {
+            var edgeAdditive = clipped
+            edgeAdditive.blendMode = .plusLighter
+            let outerW = min(14.0, max(4.0, minDim * 0.12))
+            let midW = min(7.0, max(2.4, minDim * 0.06))
+            let innerW = min(3.0, max(1.4, minDim * 0.025))
+            let pulseBoost = 1.0 + 0.4 * rimPulse
+            edgeAdditive.stroke(clipPath, with: .color(Color.white.opacity(0.045 * pulseBoost * lightScale * alpha)), lineWidth: outerW)
+            edgeAdditive.stroke(clipPath, with: .color(Color.white.opacity(0.065 * pulseBoost * lightScale * alpha)), lineWidth: midW)
+            edgeAdditive.stroke(clipPath, with: .color(Color.white.opacity(0.085 * pulseBoost * lightScale * alpha)), lineWidth: innerW)
+        }
+
+        // 3. Staggered organic waves flowing smoothly inward from the walls toward the center.
+        if animate, minDim >= HoverWaveField.minimumWaveDimension {
+            paintHoverWaves(
+                rect: rect,
+                minDim: minDim,
+                elapsed: elapsed,
+                lightScale: lightScale,
+                alpha: alpha,
+                in: &clipped
+            )
+        }
+
+        // 4. Crisp COSS translucent hairline rim + subtle top-edge specular sheen.
+        paintHoverRim(rect: rect, rimPulse: rimPulse, alpha: alpha, in: &clipped)
+    }
+
+    private func paintHoverWaves(
+        rect: CGRect,
+        minDim: CGFloat,
+        elapsed: Double,
+        lightScale: CGFloat,
+        alpha: CGFloat,
+        in context: inout GraphicsContext
+    ) {
+        let waves = HoverWaveField.activeWaves(elapsed: elapsed)
+        guard !waves.isEmpty else { return }
+
+        let segments = minDim > 220 ? 56 : 44
+        let troughOuterW = min(14.0, max(4.5, minDim * 0.068))
+        let troughCoreW = min(7.0, max(2.4, minDim * 0.034))
+        let swellOuterW = min(20.0, max(6.0, minDim * 0.095))
+        let swellMidW = min(12.0, max(3.8, minDim * 0.058))
+        let swellInnerW = min(6.0, max(2.2, minDim * 0.030))
+        let crestW = min(2.6, max(1.2, minDim * 0.014))
+
+        var additive = context
+        additive.blendMode = .plusLighter
+
+        for wave in waves {
+            let env = wave.envelope * alpha
+            guard env > 0.006 else { continue }
+
+            // Soft recessed trough trailing slightly behind the wave crest.
+            let troughProgress = max(0, wave.progress - 0.055)
+            let troughSample = HoverWaveField.sampleForProgress(troughProgress, index: wave.index)
+            let troughPoints = HoverWaveField.contourPoints(
+                in: rect,
+                sample: troughSample,
+                elapsed: elapsed,
+                segments: segments,
+                rippleMultiplier: 0.90
+            )
+            if let troughPath = smoothClosedPath(troughPoints) {
+                context.stroke(
+                    troughPath,
+                    with: .color(Color.black.opacity(0.035 * env)),
+                    style: StrokeStyle(lineWidth: troughOuterW, lineCap: .round, lineJoin: .round)
+                )
+                context.stroke(
+                    troughPath,
+                    with: .color(Color.black.opacity(0.045 * env)),
+                    style: StrokeStyle(lineWidth: troughCoreW, lineCap: .round, lineJoin: .round)
+                )
+            }
+
+            // Feathered luminous swell + directionally lit leading crest (soft Gaussian cross-section).
+            let points = HoverWaveField.contourPoints(
+                in: rect,
+                sample: wave,
+                elapsed: elapsed,
+                segments: segments
+            )
+            guard let crestPath = smoothClosedPath(points) else { continue }
+            let lum = env * lightScale
+            additive.stroke(
+                crestPath,
+                with: .color(Color.white.opacity(0.030 * lum)),
+                style: StrokeStyle(lineWidth: swellOuterW, lineCap: .round, lineJoin: .round)
+            )
+            additive.stroke(
+                crestPath,
+                with: .color(Color.white.opacity(0.045 * lum)),
+                style: StrokeStyle(lineWidth: swellMidW, lineCap: .round, lineJoin: .round)
+            )
+            additive.stroke(
+                crestPath,
+                with: .color(Color.white.opacity(0.060 * lum)),
+                style: StrokeStyle(lineWidth: swellInnerW, lineCap: .round, lineJoin: .round)
+            )
+            let crestShading = GraphicsContext.Shading.linearGradient(
+                Gradient(colors: [
+                    Color.white.opacity(0.14 * lum),
+                    Color.white.opacity(0.06 * lum),
+                ]),
+                startPoint: CGPoint(x: rect.minX, y: rect.minY),
+                endPoint: CGPoint(x: rect.maxX, y: rect.maxY)
+            )
+            additive.stroke(
+                crestPath,
+                with: crestShading,
+                style: StrokeStyle(lineWidth: crestW, lineCap: .round, lineJoin: .round)
             )
         }
     }
-}
 
-/// Ultra-lightweight overlay that draws only the single 1px hover border.
-private struct TreemapHoverOverlay: View {
-    @Environment(ScanSession.self) private var session
-    var snapshot: TreemapPicture
-    var selection: UUID?
-
-    var body: some View {
-        let hoveredID = session.hoveredID
-        Canvas { context, _ in
-            guard let hoveredID, hoveredID != selection else { return }
-            if snapshot.childOpacity > 0.72,
-               let block = snapshot.children.first(where: { $0.node.id == hoveredID }) {
-                strokeHover(block, opacity: snapshot.childOpacity, bright: snapshot.bright, in: context)
-                return
-            }
-            if snapshot.siblingOpacity > 0.4,
-               let block = snapshot.siblings.first(where: { $0.node.id == hoveredID }) {
-                strokeHover(block, opacity: snapshot.siblingOpacity, bright: snapshot.bright, in: context)
-            }
+    private func paintHoverRim(rect: CGRect, rimPulse: CGFloat, alpha: CGFloat, in context: inout GraphicsContext) {
+        let rimRect = rect.insetBy(dx: 0.5, dy: 0.5)
+        if rimRect.width > 1, rimRect.height > 1 {
+            let rimAlpha = (0.48 + 0.10 * rimPulse) * alpha
+            context.stroke(
+                Path(roundedRect: rimRect, cornerRadius: min(1.5, rimRect.height / 2)),
+                with: .color(Color.white.opacity(rimAlpha)),
+                lineWidth: 1
+            )
         }
-        .allowsHitTesting(false)
-    }
-
-    private func strokeHover(_ block: PlacedBlock, opacity: CGFloat, bright: Set<UUID>?, in context: GraphicsContext) {
-        let rect = paddedRect(block.rect)
-        guard rect.width > 2, rect.height > 2, !dimmed(block.node, bright: bright) else { return }
-        context.stroke(
-            Path(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), cornerRadius: 1),
-            with: .color(Theme.text.opacity(0.45 * opacity)),
-            lineWidth: 1
+        guard rect.width > 12, rect.height > 8 else { return }
+        var topLine = Path()
+        topLine.move(to: CGPoint(x: rect.minX + 1, y: rect.minY + 1))
+        topLine.addLine(to: CGPoint(x: rect.maxX - 1, y: rect.minY + 1))
+        let specular = GraphicsContext.Shading.linearGradient(
+            Gradient(stops: [
+                .init(color: Color.white.opacity(0.0), location: 0.0),
+                .init(color: Color.white.opacity(0.34 * alpha), location: 0.20),
+                .init(color: Color.white.opacity(0.46 * alpha), location: 0.50),
+                .init(color: Color.white.opacity(0.34 * alpha), location: 0.80),
+                .init(color: Color.white.opacity(0.0), location: 1.0),
+            ]),
+            startPoint: CGPoint(x: rect.minX, y: rect.minY + 1),
+            endPoint: CGPoint(x: rect.maxX, y: rect.minY + 1)
         )
+        context.stroke(topLine, with: specular, lineWidth: 1)
+    }
+
+    private func hoverLightScale(for category: FileCategory) -> CGFloat {
+        switch category {
+        case .audio: return 0.78
+        case .archives, .documents: return 0.90
+        case .code, .images, .video, .other: return 1.0
+        }
     }
 }
 
-@inline(__always)
-private func dimmed(_ node: FileNode, bright: Set<UUID>?) -> Bool {
-    guard let bright else { return false }
-    return !bright.contains(node.id)
-}
-
-@inline(__always)
-private func paddedRect(_ rect: CGRect) -> CGRect {
+private func paddedBlockRect(_ rect: CGRect) -> CGRect {
     let inset: CGFloat = rect.width > 12 && rect.height > 12 ? 2 : (rect.width > 5 && rect.height > 5 ? 1 : 0)
     guard inset > 0 else { return rect }
     return rect.insetBy(dx: inset, dy: inset)
 }
 
+private func isBlockDimmed(_ node: FileNode, bright: Set<UUID>?) -> Bool {
+    guard let bright else { return false }
+    return !bright.contains(node.id)
+}
+
+@MainActor
+private func drawBlockLabel(
+    _ block: PlacedBlock,
+    rect: CGRect,
+    selected: Bool,
+    dimmed: Bool,
+    opacity: CGFloat,
+    revision: Int,
+    textCache: TextCache,
+    in context: GraphicsContext
+) {
+    guard !dimmed, rect.width > 44, rect.height > 14, opacity > 0.8 else { return }
+    let measure = block.measure ?? LabelMeasure(node: block.node)
+    var layer = context
+    layer.clip(to: Path(rect.insetBy(dx: 2, dy: 1)))
+    let ink = (selected ? Theme.onSelection : Theme.text).opacity(opacity)
+    let showsSize = rect.height > 28 && rect.width > 72
+    if let plate = labelPlate(in: rect, measure: measure, showsSize: showsSize) {
+        paintLabelBacking(selected: selected, plate: plate, opacity: opacity, on: &layer)
+    }
+    var nameText = textCache.texts(for: block, measure: measure, revision: revision, in: context).name
+    nameText.shading = .color(ink)
+    layer.draw(
+        nameText,
+        at: CGPoint(x: rect.minX + 5, y: rect.minY + 9),
+        anchor: .leading
+    )
+    if showsSize {
+        var sizeText = textCache.texts(for: block, measure: measure, revision: revision, in: context).size
+        sizeText.shading = .color(ink.opacity(0.78))
+        layer.draw(
+            sizeText,
+            at: CGPoint(x: rect.minX + 5, y: rect.minY + 21),
+            anchor: .leading
+        )
+    }
+}
+
+/// Type color for one block, plus a mask taken from the name.
+/// The mask does not use the node id, so a rescan keeps it.
+private struct BlockTone {
+    var grain: BlockGrain
+    var lightMark: Bool
+
+    init(node: FileNode) {
+        grain = BlockGrain.forName(node.name)
+        lightMark = node.category == .other
+    }
+}
+
 /// Pre-rendered 2x Retina repeating GPU tiles for all 15 block patterns (light + dark).
-/// Built once on first use (< 50 KB total), replacing thousands of per-frame CPU vector paths.
+/// Built once on first use (< 50 KB total), replacing per-block CPU vector path construction.
 @MainActor
 private enum PatternTileBank {
     private static let scale: CGFloat = 2.0
@@ -415,7 +851,6 @@ private enum PatternTileBank {
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else { return nil }
 
-        // Match SwiftUI top-left coordinate space at 2x Retina scale.
         ctx.scaleBy(x: CGFloat(pixelW) / size.width, y: CGFloat(pixelH) / size.height)
         ctx.translateBy(x: 0, y: size.height)
         ctx.scaleBy(x: 1, y: -1)
@@ -435,18 +870,14 @@ private enum PatternTileBank {
         switch pattern {
         case .dots:
             fillDisk(ctx, x: cx, y: cy, diameter: 2.4)
-
         case .obliqueDashes:
             strokeLine(ctx, x1: cx - 3.1, y1: cy - 3.1, x2: cx + 3.1, y2: cy + 3.1, width: 1.2)
-
         case .horizontalDashes:
             strokeLine(ctx, x1: cx - 3.3, y1: 3.75, x2: cx + 3.3, y2: 3.75, width: 1.2)
             strokeLine(ctx, x1: cx - 3.3, y1: 11.25, x2: cx + 3.3, y2: 11.25, width: 1.2)
-
         case .verticalDashes:
             strokeLine(ctx, x1: 3.75, y1: cy - 3.3, x2: 3.75, y2: cy + 3.3, width: 1.2)
             strokeLine(ctx, x1: 11.25, y1: cy - 3.3, x2: 11.25, y2: cy + 3.3, width: 1.2)
-
         case .waves:
             let wavelength: CGFloat = 13
             let amplitude: CGFloat = 2.2
@@ -466,15 +897,12 @@ private enum PatternTileBank {
                 x += 0.5
             }
             ctx.strokePath()
-
         case .squares:
             let side: CGFloat = 5.4
             ctx.setLineWidth(1.1)
             ctx.stroke(CGRect(x: cx - side / 2, y: cy - side / 2, width: side, height: side))
-
         case .bubbles:
             strokeRing(ctx, x: cx, y: cy, diameter: 8.2, width: 1.15)
-
         case .crosshatch:
             let s = size.width
             strokeLine(ctx, x1: -s, y1: 0, x2: s, y2: 2 * s, width: 0.8)
@@ -483,11 +911,9 @@ private enum PatternTileBank {
             strokeLine(ctx, x1: s, y1: 0, x2: 0, y2: s, width: 0.8)
             strokeLine(ctx, x1: 2 * s, y1: 0, x2: 0, y2: 2 * s, width: 0.8)
             strokeLine(ctx, x1: s, y1: -s, x2: -s, y2: s, width: 0.8)
-
         case .rings:
             strokeRing(ctx, x: cx, y: cy, diameter: 7.2, width: 1.05)
             strokeRing(ctx, x: cx, y: cy, diameter: 2.8, width: 0.95)
-
         case .diagonalGrid:
             let reach: CGFloat = 3.7
             ctx.setLineWidth(1.1)
@@ -498,7 +924,6 @@ private enum PatternTileBank {
             ctx.addLine(to: CGPoint(x: cx - reach, y: cy))
             ctx.closePath()
             ctx.strokePath()
-
         case .stipple:
             let step: CGFloat = 4.7
             let cells = 10
@@ -516,7 +941,6 @@ private enum PatternTileBank {
                     fillDisk(ctx, x: px, y: py, diameter: diameter)
                 }
             }
-
         case .chevrons:
             let arm: CGFloat = 3.3
             ctx.setLineWidth(1.2)
@@ -525,7 +949,6 @@ private enum PatternTileBank {
             ctx.addLine(to: CGPoint(x: cx + arm * 0.72, y: cy))
             ctx.addLine(to: CGPoint(x: cx - arm * 0.45, y: cy + arm))
             ctx.strokePath()
-
         case .triangles:
             let height: CGFloat = 4.2
             ctx.setLineWidth(1.1)
@@ -535,12 +958,10 @@ private enum PatternTileBank {
             ctx.addLine(to: CGPoint(x: cx - height * 0.9, y: cy + height * 0.58))
             ctx.closePath()
             ctx.strokePath()
-
         case .plusSigns:
             let arm: CGFloat = 2.8
             strokeLine(ctx, x1: cx - arm, y1: cy, x2: cx + arm, y2: cy, width: 1.2)
             strokeLine(ctx, x1: cx, y1: cy - arm, x2: cx, y2: cy + arm, width: 1.2)
-
         case .brokenRings:
             ctx.setLineWidth(1.2)
             ctx.beginPath()
@@ -575,15 +996,42 @@ private enum PatternTileBank {
     }
 }
 
-/// Type color for one block, plus a mask taken from the name.
-/// The color hash is unchanged. The mask does not use the node id, so a rescan keeps it.
-private struct BlockTone {
-    var grain: BlockGrain
-    var lightMark: Bool
+@MainActor
+private final class ZoomPlayback {
+    nonisolated(unsafe) private var timer: Timer?
+    private let duration = 0.48
 
-    init(node: FileNode) {
-        grain = BlockGrain.forName(node.name)
-        lightMark = node.category == .other
+    func play(_ tick: @escaping @MainActor (CGFloat) -> Bool) {
+        stop()
+        let start = CACurrentMediaTime()
+        let duration = duration
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] timer in
+            let raw = min(1, (CACurrentMediaTime() - start) / duration)
+            let eased = 1 - pow(1 - raw, 3)
+            let keep = MainActor.assumeIsolated { () -> Bool in
+                guard let self else { return false }
+                let shouldContinue = tick(CGFloat(eased))
+                if raw >= 1 || !shouldContinue {
+                    self.timer = nil
+                    return false
+                }
+                return true
+            }
+            if raw >= 1 || !keep {
+                timer.invalidate()
+            }
+        }
+        self.timer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    deinit {
+        timer?.invalidate()
     }
 }
 
@@ -591,9 +1039,6 @@ private struct Flight {
     var from: FileNode
     var to: FileNode
     var mode: ZoomMode
-    var startTime: CFTimeInterval
-
-    static let duration: CFTimeInterval = 0.48
 }
 
 private enum ZoomMode {
@@ -608,27 +1053,79 @@ private enum ZoomMode {
     }
 }
 
-private struct LayoutKey: Hashable {
+private struct HitKey: Equatable {
     var revision: Int
+    var query: String
+    var folderIDs: [UUID]
+}
+
+private final class HitCache {
+    private var key: HitKey?
+    private var ids: Set<UUID> = []
+
+    func lookup(_ key: HitKey, make: () -> Set<UUID>) -> Set<UUID> {
+        if key == self.key { return ids }
+        self.key = key
+        ids = make()
+        return ids
+    }
+}
+
+private struct LayoutKey: Hashable {
     var owner: UUID
     var width: Int
     var height: Int
+    var revision: Int
+}
+
+/// Resolved label text per node, so a zoom flight does not lay out every label
+/// again on every frame. Cleared whenever the tree revision changes.
+private final class TextCache {
+    private var key = ""
+    private var entries: [UUID: (name: GraphicsContext.ResolvedText, size: GraphicsContext.ResolvedText)] = [:]
+
+    func texts(
+        for block: PlacedBlock,
+        measure: LabelMeasure,
+        revision: Int,
+        in context: GraphicsContext
+    ) -> (name: GraphicsContext.ResolvedText, size: GraphicsContext.ResolvedText) {
+        let next = "\(revision)"
+        if key != next {
+            key = next
+            entries.removeAll(keepingCapacity: true)
+        }
+        if let hit = entries[block.node.id] { return hit }
+        if entries.count > 4_096 { entries.removeAll(keepingCapacity: true) }
+        let resolved = (
+            name: context.resolve(Text(block.node.name).font(.system(size: 10, weight: .medium))),
+            size: context.resolve(Text(measure.sizeText).font(.system(size: 10)))
+        )
+        entries[block.node.id] = resolved
+        return resolved
+    }
 }
 
 private final class LayoutMemo {
     private var stored: [LayoutKey: [PlacedBlock]] = [:]
+    private var order: [LayoutKey] = []
+    private let capacity = 8
 
     func blocks(owner: UUID, size: CGSize, revision: Int, make: () -> [PlacedBlock]) -> [PlacedBlock] {
         let key = LayoutKey(
-            revision: revision,
             owner: owner,
             width: Int(size.width.rounded()),
-            height: Int(size.height.rounded())
+            height: Int(size.height.rounded()),
+            revision: revision
         )
         if let hit = stored[key] { return hit }
         let made = make()
-        if stored.count > 6 { stored.removeAll(keepingCapacity: true) }
+        if stored.count >= capacity, !order.isEmpty {
+            let evicted = order.removeFirst()
+            stored.removeValue(forKey: evicted)
+        }
         stored[key] = made
+        order.append(key)
         return made
     }
 }
@@ -637,7 +1134,6 @@ private struct PlacedBlock {
     var node: FileNode
     var rect: CGRect
     var tone: BlockTone
-    /// Computed lazily only for blocks large enough to display a text label.
     var measure: LabelMeasure?
 }
 
@@ -756,7 +1252,51 @@ private func labelPlate(in rect: CGRect, measure: LabelMeasure, showsSize: Bool)
 
 /// Solid plate behind the words so the mask stops at the letters.
 /// Amber only when this block is the selection. The rest of the block keeps its mask.
-private func paintLabelBacking(selected: Bool, plate: CGRect, opacity: CGFloat, on layer: inout GraphicsContext) {
+private func paintLabelBacking(selected: Bool, plate: CGRect, opacity: CGFloat, on context: inout GraphicsContext) {
     let color = selected ? Theme.selection : Theme.labelInk
-    layer.fill(Path(plate), with: .color(color.opacity(opacity)))
+    context.fill(Path(plate), with: .color(color.opacity(opacity)))
+}
+
+/// Reference wrapper around `HoverTrailState` so `Canvas` can advance smooth hover trails
+/// at 60 fps without triggering SwiftUI state-mutation warnings during view evaluation.
+@MainActor
+private final class HoverAnimator {
+    private var trail = HoverTrailState()
+
+    var isIdle: Bool { trail.isIdle }
+    var activeIDs: [UUID] { Array(trail.entries.keys) }
+
+    func setHovered(_ id: UUID?, at now: Double) {
+        trail.setHovered(id, at: now)
+    }
+
+    func advance(to now: Double) {
+        trail.advance(to: now)
+    }
+
+    func reset() {
+        trail.reset()
+    }
+
+    func state(for id: UUID, at now: Double) -> (intensity: CGFloat, elapsed: Double)? {
+        trail.state(for: id, at: now)
+    }
+}
+
+/// Closed C1-smooth curve passing through midpoints between consecutive samples.
+private func smoothClosedPath(_ points: [CGPoint]) -> Path? {
+    let count = points.count
+    guard count >= 3 else { return nil }
+    var path = Path()
+    let last = points[count - 1]
+    let first = points[0]
+    path.move(to: CGPoint(x: (last.x + first.x) * 0.5, y: (last.y + first.y) * 0.5))
+    for i in 0..<count {
+        let current = points[i]
+        let next = points[(i + 1) % count]
+        let mid = CGPoint(x: (current.x + next.x) * 0.5, y: (current.y + next.y) * 0.5)
+        path.addQuadCurve(to: mid, control: current)
+    }
+    path.closeSubpath()
+    return path
 }

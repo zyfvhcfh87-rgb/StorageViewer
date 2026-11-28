@@ -13,9 +13,6 @@ struct StartPoint: Identifiable, Equatable, Sendable {
 @MainActor
 @Observable
 final class ScanSession {
-    static let defaultFilterRowLimit = 2_000
-    static let filterRowStep = 3_000
-
     var phase: Phase = .empty
     var root: FileNode?
     var rootURL: URL?
@@ -23,19 +20,13 @@ final class ScanSession {
     var filesSeen = 0
     var bytesCounted: Int64 = 0
     var skippedCount = 0
-    var navigation: [UUID] = []
+    private(set) var navigation: [UUID] = []
+    private(set) var chain: [FileNode] = []
     var expanded: Set<UUID> = []
     var selection: UUID?
     private(set) var selectedNode: FileNode?
     var hoveredID: UUID?
-    var filter = "" {
-        didSet {
-            if filter != oldValue {
-                filterRowLimit = Self.defaultFilterRowLimit
-                scheduleFilterUpdate(debounced: true)
-            }
-        }
-    }
+    var filter = ""
     var listScrollToken = 0
     var focusFilterTick = 0
     var startPoints: [StartPoint] = []
@@ -43,31 +34,21 @@ final class ScanSession {
     var treeRevision = 0
     var renameTarget: FileNode?
     var treeError: String?
-    var busyMessage: String?
-
-    private(set) var cachedChain: [FileNode] = []
-    private(set) var listRows: [ListDisplayRow] = []
-    private(set) var listHeaderCountText = "0"
-    private(set) var filterBrightIDs: Set<UUID>?
-    private(set) var filterHasMore = false
-    private(set) var isFiltering = false
 
     private var readyFile: String?
-    private var filterRowLimit = ScanSession.defaultFilterRowLimit
-    private var filterGeneration = 0
-    private var filterTask: Task<Void, Never>?
-    private var filterCancelFlag = CancellationFlag()
-    private var activeEditCount = 0
+    private weak var hoveredNode: FileNode?
 
     var canGoBack: Bool { history.canGoBack }
     var canGoForward: Bool { history.canGoForward }
+    var canGoUp: Bool { chain.count > 1 }
+    var current: FileNode? { chain.last }
 
     private var history = FolderHistory<BrowsePlace>()
     private var generation = 0
     private var cancelFlag = CancellationFlag()
     private var didConsumeLaunch = false
 
-    enum Phase: Equatable {
+    enum Phase: String, Equatable {
         case empty
         case scanning
         case ready
@@ -84,12 +65,15 @@ final class ScanSession {
                 url: FileManager.default.homeDirectoryForCurrentUser
             )
         ]
-        refreshStartPoints()
+        Task {
+            let points = await Task.detached(priority: .utility) {
+                Self.makeStartPoints()
+            }.value
+            if self.startPoints != points {
+                self.startPoints = points
+            }
+        }
     }
-
-    var canGoUp: Bool { cachedChain.count > 1 }
-    var chain: [FileNode] { cachedChain }
-    var current: FileNode? { cachedChain.last }
 
     var statusLine: String {
         var parts = ["\(ByteFormat.count(filesSeen)) files", ByteFormat.bytes(bytesCounted)]
@@ -97,6 +81,17 @@ final class ScanSession {
             parts.append("\(ByteFormat.count(skippedCount)) unreadable")
         }
         return parts.joined(separator: "  ·  ")
+    }
+
+    var footerText: String {
+        if let node = hoveredNode {
+            let kind = node.isDirectory ? "folder" : node.category.rawValue
+            return "\(node.name)  ·  \(ByteFormat.bytes(node.byteSize))  ·  \(kind)"
+        }
+        if let rootURL {
+            return rootURL.path
+        }
+        return "Logical size. Folders add up their contents."
     }
 
     func consumeLaunchArgumentsIfNeeded() {
@@ -129,49 +124,45 @@ final class ScanSession {
 
     func startScan(_ url: URL) {
         cancelFlag.cancel()
-        filterTask?.cancel()
-        filterTask = nil
-        filterCancelFlag.cancel()
-
         let flag = CancellationFlag()
         cancelFlag = flag
         generation += 1
         let generation = generation
         let displayName = Self.displayName(for: url)
+        let switchingFolder = rootURL?.standardizedFileURL != url.standardizedFileURL
 
-        // Release the old million-node tree on a background thread so starting a scan never stutters the UI.
         let oldRoot = root
         phase = .scanning
         root = nil
-        cachedChain = []
-        listRows = []
-        listHeaderCountText = "0"
-        filterBrightIDs = nil
-        filterHasMore = false
-        isFiltering = false
-        rootURL = url
-        rootTitle = displayName
-        navigation = []
-        expanded = []
-        selection = nil
-        selectedNode = nil
-        hoveredID = nil
-        hoveredNode = nil
-        copiedNode = nil
-        renameTarget = nil
-        busyMessage = nil
-        activeEditCount = 0
-        filesSeen = 0
-        bytesCounted = 0
-        skippedCount = 0
-        history.clear()
-
         if let oldRoot {
             DispatchQueue.global(qos: .utility).async {
                 _ = oldRoot
             }
         }
-        refreshStartPoints()
+        rootURL = url
+        rootTitle = displayName
+        setChain([])
+        expanded = []
+        setSelection(nil)
+        hover(nil)
+        copiedNode = nil
+        renameTarget = nil
+        treeError = nil
+        if switchingFolder {
+            filter = ""
+        }
+        filesSeen = 0
+        bytesCounted = 0
+        skippedCount = 0
+        treeRevision += 1
+        history.clear()
+
+        Task {
+            let points = await Task.detached(priority: .utility) {
+                Self.makeStartPoints()
+            }.value
+            self.startPoints = points
+        }
 
         let pipe = ProgressPipe { [weak self] progress in
             guard let self, self.generation == generation else { return }
@@ -212,47 +203,35 @@ final class ScanSession {
     }
 
     func goUp() {
-        let nodes = cachedChain
-        guard nodes.count > 1 else { return }
+        guard chain.count > 1 else { return }
         let previous = navigation
         withAnimation(Self.browse) {
-            if let leaving = nodes.last {
+            if let leaving = chain.last {
                 expanded.remove(leaving.id)
             }
-            let nextChain = Array(nodes.dropLast())
-            cachedChain = nextChain
-            navigation = nextChain.map(\.id)
-            selection = nil
-            selectedNode = nil
-            hoveredID = nil
-            hoveredNode = nil
+            setChain(Array(chain.dropLast()))
+            setSelection(nil)
+            hover(nil)
             noteNavigation(from: previous)
         }
-        rebuildUnfilteredRowsIfNeeded()
     }
 
     func reveal(index: Int) {
-        let nodes = cachedChain
-        guard index >= 0, index < nodes.count else { return }
+        guard index >= 0, index < chain.count else { return }
         let previous = navigation
         withAnimation(Self.browse) {
-            for node in nodes.dropFirst(index + 1) {
+            for node in chain.dropFirst(index + 1) {
                 expanded.remove(node.id)
             }
-            let nextChain = Array(nodes.prefix(index + 1))
-            cachedChain = nextChain
-            navigation = nextChain.map(\.id)
-            selection = nil
-            selectedNode = nil
-            hoveredID = nil
-            hoveredNode = nil
+            setChain(Array(chain.prefix(index + 1)))
+            setSelection(nil)
+            hover(nil)
             noteNavigation(from: previous)
         }
-        rebuildUnfilteredRowsIfNeeded()
     }
 
     func zoom(_ node: FileNode) {
-        guard node.isDirectory else {
+        guard node.isDirectory, !node.isMount else {
             selectFromMap(node)
             return
         }
@@ -262,70 +241,51 @@ final class ScanSession {
             for folder in path where folder.isDirectory {
                 expanded.insert(folder.id)
             }
-            cachedChain = path
-            navigation = path.map(\.id)
-            selection = node.id
-            selectedNode = node
-            hoveredID = nil
-            hoveredNode = nil
+            setChain(path)
+            setSelection(node)
+            hover(nil)
             listScrollToken += 1
             noteNavigation(from: previous)
         }
-        rebuildUnfilteredRowsIfNeeded()
     }
 
     func toggleDisclosure(_ node: FileNode) {
-        guard node.isDirectory else { return }
+        guard node.isDirectory, !node.isMount else { return }
         let previous = navigation
         withAnimation(Self.browse) {
             if expanded.contains(node.id) {
                 expanded.remove(node.id)
-                if currentIsInside(node.id), let parent = node.parent {
-                    let parentPath = parent.pathFromRoot()
-                    cachedChain = parentPath
-                    navigation = parentPath.map(\.id)
+                if chain.contains(where: { $0.id == node.id }), let parent = node.parent {
+                    setChain(parent.pathFromRoot())
                 }
             } else {
                 let path = node.pathFromRoot()
                 for folder in path where folder.isDirectory {
                     expanded.insert(folder.id)
                 }
-                cachedChain = path
-                navigation = path.map(\.id)
-                selection = node.id
-                selectedNode = node
+                setChain(path)
+                setSelection(node)
                 listScrollToken += 1
             }
-            hoveredID = nil
-            hoveredNode = nil
+            hover(nil)
             noteNavigation(from: previous)
         }
-        rebuildUnfilteredRowsIfNeeded()
     }
 
     func selectFromList(_ node: FileNode) {
-        if selection != node.id {
-            selection = node.id
-            selectedNode = node
-        }
+        setSelection(node)
     }
 
     func selectFromMap(_ node: FileNode) {
-        selection = node.id
-        selectedNode = node
+        setSelection(node)
         listScrollToken += 1
     }
 
     func hover(_ node: FileNode?) {
         let nextID = node?.id
         guard hoveredID != nextID else { return }
-        hoveredID = nextID
         hoveredNode = node
-    }
-
-    func showMoreFilterResults() {
-        filterRowLimit += Self.filterRowStep
-        scheduleFilterUpdate(debounced: false)
+        hoveredID = nextID
     }
 
     func canPaste(onto node: FileNode) -> Bool {
@@ -354,18 +314,22 @@ final class ScanSession {
         renameTarget = node
     }
 
-    func commitRename(_ node: FileNode, to name: String) {
-        perform {
+    /// Renames `node` on disk and in the tree. Returns an error message on failure, or nil on success.
+    func commitRename(_ node: FileNode, to name: String) -> String? {
+        do {
             try TreeEditor.rename(node, to: name, rootURL: try requireRootURL())
-            refreshTree()
+            bumpTree(fileDelta: 0)
+            return nil
+        } catch {
+            return error.localizedDescription
         }
     }
 
     func paste(onto node: FileNode) {
         guard let copiedNode else { return }
         do {
-            let (request, destination) = try TreeEditor.preparePaste(copiedNode, onto: node, rootURL: try requireRootURL())
-            runBackgroundCopy(request, into: destination, label: copiedNode.name)
+            let (folder, plan) = try TreeEditor.preparePaste(copiedNode, onto: node, rootURL: try requireRootURL())
+            runCopy(plan, into: folder)
         } catch {
             treeError = error.localizedDescription
         }
@@ -373,38 +337,10 @@ final class ScanSession {
 
     func duplicate(_ node: FileNode) {
         do {
-            let (request, parent) = try TreeEditor.prepareDuplicate(node, rootURL: try requireRootURL())
-            runBackgroundCopy(request, into: parent, label: node.name)
+            let (folder, plan) = try TreeEditor.prepareDuplicate(node, rootURL: try requireRootURL())
+            runCopy(plan, into: folder)
         } catch {
             treeError = error.localizedDescription
-        }
-    }
-
-    private func runBackgroundCopy(_ request: TreeEditor.CopyRequest, into folder: FileNode, label: String) {
-        let activeGeneration = generation
-        activeEditCount += 1
-        busyMessage = "Copying “\(label)”…"
-        Task {
-            do {
-                let created = try await Task.detached(priority: .userInitiated) {
-                    try TreeEditor.performCopyOnDisk(request)
-                }.value
-                guard self.generation == activeGeneration else { return }
-                self.finishBusyEdit()
-                TreeEditor.attachCopiedNode(created, to: folder)
-                self.revealCreated(created)
-            } catch {
-                guard self.generation == activeGeneration else { return }
-                self.finishBusyEdit()
-                self.treeError = error.localizedDescription
-            }
-        }
-    }
-
-    private func finishBusyEdit() {
-        activeEditCount = max(0, activeEditCount - 1)
-        if activeEditCount == 0 {
-            busyMessage = nil
         }
     }
 
@@ -417,99 +353,72 @@ final class ScanSession {
         alert.addButton(withTitle: "Cancel")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
 
-        let request: TreeEditor.TrashRequest
+        let zoomedInside = chain.contains { $0.id == node.id }
+        let fallback = node.parent?.pathFromRoot() ?? []
+        let dropCopy = copiedNode.map { node.contains($0) } ?? false
+        let dropSelection = selectedNode.map { node.contains($0) } ?? (selection == node.id)
+        let dropHover = hoveredNode.map { node.contains($0) } ?? (hoveredID == node.id)
+        let dropRename = renameTarget.map { node.contains($0) } ?? false
+        let removedDirIDs = directoryIDs(in: node)
+        let removedFiles = node.fileCount()
+        let previous = navigation
+
         do {
-            request = try TreeEditor.prepareTrash(node, rootURL: try requireRootURL())
+            try TreeEditor.trash(node, rootURL: try requireRootURL())
+            if dropCopy { copiedNode = nil }
+            if dropSelection { setSelection(nil) }
+            if dropHover { hover(nil) }
+            if dropRename { renameTarget = nil }
+            expanded.subtract(removedDirIDs)
+            history.removeAll { place in
+                place.path.contains { removedDirIDs.contains($0) }
+            }
+            if zoomedInside, let root {
+                setChain(fallback.isEmpty ? [root] : fallback)
+            }
+            bumpTree(fileDelta: -removedFiles)
+            if history.current?.path != navigation {
+                noteNavigation(from: previous)
+            }
         } catch {
             treeError = error.localizedDescription
-            return
         }
+    }
 
-        let zoomedInside = cachedChain.contains { $0.id == node.id }
-        let fallbackPath = node.parent?.pathFromRoot() ?? []
-        let dropCopy = copiedNode.map { node.contains($0) } ?? false
-        let previous = navigation
-        let activeGeneration = generation
-        activeEditCount += 1
-        busyMessage = "Moving “\(node.name)” to Trash…"
-
+    private func runCopy(_ plan: TreeEditor.CopyPlan, into folder: FileNode) {
+        let generation = generation
         Task {
             do {
-                try await Task.detached(priority: .userInitiated) {
-                    try TreeEditor.performTrashOnDisk(request)
+                let created = try await Task.detached(priority: .userInitiated) {
+                    try TreeEditor.executeCopy(plan)
                 }.value
-                guard self.generation == activeGeneration else { return }
-                self.finishBusyEdit()
-                TreeEditor.detachTrashedNode(node)
-                if dropCopy { self.copiedNode = nil }
-                if zoomedInside, let root = self.root {
-                    let nextChain = fallbackPath.isEmpty ? [root] : fallbackPath
-                    self.cachedChain = nextChain
-                    self.navigation = nextChain.map(\.id)
+                guard self.generation == generation,
+                      let root = self.root,
+                      folder === root || folder.parent != nil else {
+                    return
                 }
-                self.expanded.remove(node.id)
-                if self.selection == node.id {
-                    self.selection = nil
-                    self.selectedNode = nil
-                }
-                if self.hoveredID == node.id {
-                    self.hoveredID = nil
-                    self.hoveredNode = nil
-                }
-                self.refreshTree()
-                self.noteNavigation(from: previous)
+                TreeEditor.attachCopy(created, to: folder)
+                self.expanded.insert(folder.id)
+                self.setSelection(created)
+                self.listScrollToken += 1
+                self.bumpTree(fileDelta: created.fileCount())
             } catch {
-                guard self.generation == activeGeneration else { return }
-                self.finishBusyEdit()
+                guard self.generation == generation else { return }
                 self.treeError = error.localizedDescription
             }
         }
     }
 
-    private func revealCreated(_ node: FileNode) {
-        if let parent = node.parent { expanded.insert(parent.id) }
-        selection = node.id
-        selectedNode = node
-        listScrollToken += 1
-        refreshTree()
-    }
-
-    private func refreshTree() {
+    private func bumpTree(fileDelta: Int) {
         guard let root else { return }
         bytesCounted = root.byteSize
-        filesSeen = root.fileCount
+        filesSeen = max(0, filesSeen + fileDelta)
         treeRevision += 1
-        rebuildChain()
-        scheduleFilterUpdate(debounced: false)
     }
 
     private func requireRootURL() throws -> URL {
         guard let rootURL else { throw TreeEditError.missingItem }
         return rootURL
-    }
-
-    private func perform(_ work: () throws -> Void) {
-        do {
-            try work()
-        } catch {
-            treeError = error.localizedDescription
-        }
-    }
-
-    private weak var hoveredNode: FileNode?
-
-    var footerText: String {
-        if let busyMessage {
-            return busyMessage
-        }
-        if let node = hoveredNode {
-            let kind = node.isDirectory ? "folder" : node.category.rawValue
-            return "\(node.name)  ·  \(ByteFormat.bytes(node.byteSize))  ·  \(kind)"
-        }
-        if let rootURL {
-            return rootURL.path
-        }
-        return "Logical size. Folders add up their contents."
     }
 
     private func apply(_ outcome: ScanOutcome) {
@@ -518,17 +427,14 @@ final class ScanSession {
         skippedCount = outcome.skippedCount
         root = outcome.root
         if let root {
-            cachedChain = [root]
-            navigation = [root.id]
+            setChain([root])
         } else {
-            cachedChain = []
-            navigation = []
+            setChain([])
         }
         expanded = []
-        selection = nil
-        selectedNode = nil
-        hoveredID = nil
-        hoveredNode = nil
+        setSelection(nil)
+        hover(nil)
+        treeRevision += 1
         if root != nil {
             history.reset(to: place)
         } else {
@@ -543,136 +449,17 @@ final class ScanSession {
         } else {
             phase = .ready
         }
-        scheduleFilterUpdate(debounced: false)
         writeReadyFile(outcome)
-    }
-
-    private func rebuildChain() {
-        guard let root else {
-            cachedChain = []
-            return
-        }
-        var nodes = [root]
-        var cursor = root
-        for id in navigation.dropFirst() {
-            guard let next = cursor.children.first(where: { $0.id == id }) else { break }
-            nodes.append(next)
-            cursor = next
-        }
-        cachedChain = nodes
-    }
-
-    private func rebuildUnfilteredRowsIfNeeded() {
-        let trimmed = filter.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.isEmpty else { return }
-        rebuildExpandedListRows()
-    }
-
-    private func rebuildExpandedListRows() {
-        guard let root else {
-            listRows = []
-            listHeaderCountText = "0"
-            return
-        }
-        let listed = NameFilter.expandedRows(
-            children: root.children,
-            expanded: expanded,
-            parentSize: root.byteSize
-        )
-        var display: [ListDisplayRow] = []
-        display.reserveCapacity(listed.count)
-        for row in listed {
-            display.append(ListDisplayRow(kind: .node(row.node), depth: row.depth, parentSize: row.parentSize))
-            if row.node.isDirectory, row.node.children.isEmpty, expanded.contains(row.node.id) {
-                display.append(ListDisplayRow(kind: .empty(row.node.id), depth: row.depth + 1, parentSize: row.node.byteSize))
-            }
-        }
-        listRows = display
-        listHeaderCountText = "\(root.children.count)"
-        filterBrightIDs = nil
-        filterHasMore = false
-        isFiltering = false
-    }
-
-    private func scheduleFilterUpdate(debounced: Bool) {
-        filterTask?.cancel()
-        filterTask = nil
-        filterCancelFlag.cancel()
-
-        guard let root else {
-            listRows = []
-            listHeaderCountText = "0"
-            filterBrightIDs = nil
-            filterHasMore = false
-            isFiltering = false
-            return
-        }
-
-        let trimmed = filter.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            rebuildExpandedListRows()
-            return
-        }
-
-        filterGeneration += 1
-        let gen = filterGeneration
-        let rev = treeRevision
-        let limit = filterRowLimit
-        let cancelFlag = CancellationFlag()
-        filterCancelFlag = cancelFlag
-        isFiltering = true
-
-        filterTask = Task { @MainActor in
-            if debounced {
-                try? await Task.sleep(for: .milliseconds(150))
-            }
-            guard !Task.isCancelled, self.filterGeneration == gen else { return }
-
-            let result = await Task.detached(priority: .userInitiated) {
-                NameFilter.search(
-                    children: root.children,
-                    query: trimmed,
-                    parentSize: root.byteSize,
-                    rowLimit: limit,
-                    isCancelled: { cancelFlag.isCancelled }
-                )
-            }.value
-
-            guard !Task.isCancelled,
-                  !cancelFlag.isCancelled,
-                  self.filterGeneration == gen,
-                  self.treeRevision == rev,
-                  self.root === root else { return }
-
-            var display: [ListDisplayRow] = []
-            display.reserveCapacity(result.rows.count)
-            for row in result.rows {
-                display.append(ListDisplayRow(kind: .node(row.node), depth: row.depth, parentSize: row.parentSize))
-            }
-            self.listRows = display
-            self.listHeaderCountText = "\(result.matchedTopCount) of \(root.children.count)"
-            self.filterBrightIDs = result.brightIDs
-            self.filterHasMore = result.hasMore
-            self.isFiltering = false
-        }
     }
 
     private func writeReadyFile(_ outcome: ScanOutcome) {
         guard let readyFile else { return }
-        var lines: [String] = []
-        let phaseName: String
-        switch phase {
-        case .ready: phaseName = "ready"
-        case .cancelled: phaseName = "cancelled"
-        case .permissionDenied: phaseName = "permissionDenied"
-        case .missing: phaseName = "missing"
-        case .empty: phaseName = "empty"
-        case .scanning: phaseName = "scanning"
-        }
-        lines.append("phase\t\(phaseName)")
-        lines.append("files\t\(outcome.filesSeen)")
-        lines.append("bytes\t\(outcome.bytesCounted)")
-        lines.append("skipped\t\(outcome.skippedCount)")
+        var lines = [
+            "phase\t\(phase.rawValue)",
+            "files\t\(outcome.filesSeen)",
+            "bytes\t\(outcome.bytesCounted)",
+            "skipped\t\(outcome.skippedCount)"
+        ]
         if let root = outcome.root {
             lines.append("root\t\(root.byteSize)\t\(sanitized(root.name))")
             for child in root.children {
@@ -680,7 +467,7 @@ final class ScanSession {
                 lines.append("child\t\(child.byteSize)\t\(kind)\t\(child.category.rawValue)\t\(sanitized(child.name))")
             }
         }
-        let data = lines.joined(separator: "\n").appending("\n").data(using: .utf8)
+        let data = (lines.joined(separator: "\n") + "\n").data(using: .utf8)
         try? data?.write(to: URL(fileURLWithPath: readyFile), options: .atomic)
     }
 
@@ -694,50 +481,75 @@ final class ScanSession {
         BrowsePlace(path: navigation, expanded: expanded, selection: selection)
     }
 
+    private func setChain(_ nodes: [FileNode]) {
+        chain = nodes
+        navigation = nodes.map(\.id)
+    }
+
+    private func setSelection(_ node: FileNode?) {
+        selectedNode = node
+        selection = node?.id
+    }
+
     private func noteNavigation(from previous: [UUID]) {
         guard navigation != previous else { return }
         history.push(place)
     }
 
     private func show(_ place: BrowsePlace) {
+        let resolvedChain = resolveChain(for: place.path)
+        let resolvedSelection = resolveNode(id: place.selection, in: resolvedChain)
         withAnimation(Self.browse) {
-            navigation = place.path
+            setChain(resolvedChain)
             expanded = place.expanded
-            selection = place.selection
-            hoveredID = nil
-            hoveredNode = nil
-            rebuildChain()
-            selectedNode = resolveNode(for: place.selection)
+            setSelection(resolvedSelection)
+            hover(nil)
             listScrollToken += 1
         }
-        rebuildUnfilteredRowsIfNeeded()
     }
 
-    private func resolveNode(for id: UUID?) -> FileNode? {
-        guard let id, let root else { return nil }
-        if let active = cachedChain.last, active.id == id { return active }
-        if let active = cachedChain.last, let child = active.children.first(where: { $0.id == id }) {
-            return child
+    private func resolveChain(for path: [UUID]) -> [FileNode] {
+        guard let root else { return [] }
+        var nodes = [root]
+        var cursor = root
+        for id in path.dropFirst() {
+            guard let next = cursor.children.first(where: { $0.id == id }) else { break }
+            nodes.append(next)
+            cursor = next
         }
-        if root.id == id { return root }
-        return findNode(id, under: root)
+        return nodes
     }
 
-    private func findNode(_ id: UUID, under node: FileNode) -> FileNode? {
-        if node.id == id { return node }
-        for child in node.children {
-            if let found = findNode(id, under: child) { return found }
+    private func resolveNode(id: UUID?, in chain: [FileNode]) -> FileNode? {
+        guard let id, let root else { return nil }
+        if let current = chain.last {
+            if current.id == id { return current }
+            if let child = current.children.first(where: { $0.id == id }) { return child }
+        }
+        if let onChain = chain.first(where: { $0.id == id }) { return onChain }
+        if root.id == id { return root }
+        var stack: [FileNode] = [root]
+        while let candidate = stack.popLast() {
+            if candidate.id == id { return candidate }
+            if candidate.isDirectory {
+                stack.append(contentsOf: candidate.children)
+            }
         }
         return nil
     }
 
-    private func currentIsInside(_ id: UUID) -> Bool {
-        var cursor = current
-        while let node = cursor {
-            if node.id == id { return true }
-            cursor = node.parent
+    private func directoryIDs(in root: FileNode) -> Set<UUID> {
+        guard root.isDirectory else { return [] }
+        var ids: Set<UUID> = []
+        var stack: [FileNode] = [root]
+        while let node = stack.popLast() {
+            guard node.isDirectory else { continue }
+            ids.insert(node.id)
+            for child in node.children where child.isDirectory {
+                stack.append(child)
+            }
         }
-        return false
+        return ids
     }
 
     private func sanitized(_ name: String) -> String {
@@ -748,17 +560,6 @@ final class ScanSession {
     private func value(after flag: String, in args: [String]) -> String? {
         guard let index = args.firstIndex(of: flag), index + 1 < args.count else { return nil }
         return args[index + 1]
-    }
-
-    private func refreshStartPoints() {
-        Task {
-            let loaded = await Task.detached(priority: .utility) {
-                Self.makeStartPoints()
-            }.value
-            if self.startPoints != loaded {
-                self.startPoints = loaded
-            }
-        }
     }
 
     private static func displayName(for url: URL) -> String {
@@ -775,7 +576,7 @@ final class ScanSession {
         return (try? url.resourceValues(forKeys: [.volumeNameKey]).volumeName) ?? "Volume"
     }
 
-    nonisolated private static func makeStartPoints() -> [StartPoint] {
+    private nonisolated static func makeStartPoints() -> [StartPoint] {
         var points = [
             StartPoint(
                 id: "home",
@@ -783,11 +584,14 @@ final class ScanSession {
                 url: FileManager.default.homeDirectoryForCurrentUser
             )
         ]
+        var seenPaths = Set<String>()
         let volumes = FileManager.default.mountedVolumeURLs(
             includingResourceValuesForKeys: [.volumeNameKey],
             options: [.skipHiddenVolumes]
         ) ?? []
         for volume in volumes {
+            let path = volume.standardizedFileURL.path
+            guard seenPaths.insert(path).inserted else { continue }
             let name = (try? volume.resourceValues(forKeys: [.volumeNameKey]).volumeName) ?? ""
             let title = name.isEmpty ? (volume.lastPathComponent.isEmpty ? "Volume" : volume.lastPathComponent) : name
             points.append(StartPoint(id: volume.path, title: title, url: volume))
@@ -796,29 +600,59 @@ final class ScanSession {
     }
 }
 
-private final class CancellationFlag: @unchecked Sendable {
-    private let state = OSAllocatedUnfairLock(initialState: false)
+private final class CancellationFlag: Sendable {
+    private let cancelled = OSAllocatedUnfairLock(initialState: false)
 
     func cancel() {
-        state.withLock { $0 = true }
+        cancelled.withLock { $0 = true }
     }
 
     var isCancelled: Bool {
-        state.withLock { $0 }
+        cancelled.withLock { $0 }
     }
 }
 
-private final class ProgressPipe: @unchecked Sendable {
-    private let handler: @MainActor (ScanProgress) -> Void
+/// Coalesces progress snapshots from background workers so at most one MainActor
+/// delivery is scheduled at a time and updates always arrive in order.
+private final class ProgressPipe: Sendable {
+    private struct State {
+        var latest: ScanProgress?
+        var scheduled = false
+    }
 
-    init(handler: @escaping @MainActor (ScanProgress) -> Void) {
+    private let state = OSAllocatedUnfairLock(initialState: State())
+    private let handler: @MainActor @Sendable (ScanProgress) -> Void
+
+    init(handler: @escaping @MainActor @Sendable (ScanProgress) -> Void) {
         self.handler = handler
     }
 
     func send(_ progress: ScanProgress) {
-        let handler = handler
-        Task { @MainActor in
-            handler(progress)
+        let shouldSchedule = state.withLock { current -> Bool in
+            current.latest = progress
+            if current.scheduled { return false }
+            current.scheduled = true
+            return true
+        }
+        guard shouldSchedule else { return }
+        Task { @MainActor [self] in
+            self.drain()
+        }
+    }
+
+    @MainActor
+    private func drain() {
+        while true {
+            let next = state.withLock { current -> ScanProgress? in
+                if let value = current.latest {
+                    current.latest = nil
+                    return value
+                }
+                current.scheduled = false
+                return nil
+            }
+            guard let next else { return }
+            handler(next)
         }
     }
 }

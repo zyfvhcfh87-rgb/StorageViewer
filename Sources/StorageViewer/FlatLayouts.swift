@@ -24,16 +24,50 @@ enum FlatLayout: String, CaseIterable, Identifiable {
 
 struct LayoutPicker: View {
     @Binding var layout: FlatLayout
+    @State private var hovered: FlatLayout?
 
     var body: some View {
-        Picker("Layout", selection: $layout) {
+        HStack(spacing: 2) {
             ForEach(FlatLayout.allCases) { item in
-                Text(item.title).tag(item)
+                let on = item == layout
+                Button {
+                    layout = item
+                } label: {
+                    Text(item.title)
+                        .font(.system(size: 12, weight: on ? .semibold : .medium))
+                        .foregroundStyle(on ? Theme.chromeInk : (hovered == item ? Theme.text : Theme.chromeMuted))
+                        .padding(.horizontal, 10)
+                        .frame(height: 24)
+                        .background {
+                            if on {
+                                Capsule().fill(Theme.chromeWhite)
+                            } else if hovered == item {
+                                Capsule().fill(Theme.chromeHover)
+                            }
+                        }
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .onHover { inside in
+                    if inside {
+                        hovered = item
+                    } else if hovered == item {
+                        hovered = nil
+                    }
+                }
+                .accessibilityLabel(item.title)
+                .accessibilityIdentifier("layout-\(item.rawValue)")
+                .accessibilityAddTraits(on ? .isSelected : [])
             }
         }
-        .pickerStyle(.segmented)
-        .labelsHidden()
-        .frame(width: 420)
+        .padding(3)
+        .background(Theme.chromeFill, in: Capsule())
+        .overlay {
+            Capsule().strokeBorder(Theme.chromeHairline, lineWidth: 1)
+        }
+        .animation(.easeOut(duration: 0.16), value: layout)
+        .animation(.easeOut(duration: 0.12), value: hovered)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("layout-picker")
         .accessibilityLabel("Layout")
         .accessibilityValue(layout.title)
@@ -48,6 +82,7 @@ struct CossArrangement<Map: View, List: View>: View {
     @ViewBuilder var list: () -> List
 
     var body: some View {
+        let _ = session.treeRevision
         let facts = makeFacts()
         Group {
             switch layout {
@@ -58,7 +93,13 @@ struct CossArrangement<Map: View, List: View>: View {
             case .ledger:
                 LedgerScreen(facts: facts, map: map, list: list)
             case .prompt:
-                PromptScreen(facts: facts, map: map)
+                PromptScreen(facts: facts, map: map) { node in
+                    if session.selection == node.id, node.isDirectory {
+                        session.zoom(node)
+                    } else {
+                        session.selectFromMap(node)
+                    }
+                }
             }
         }
         .accessibilityIdentifier("flat-layout")
@@ -66,7 +107,6 @@ struct CossArrangement<Map: View, List: View>: View {
     }
 
     private func makeFacts() -> CossFacts {
-        let _ = session.treeRevision
         guard let current = session.current, let root = session.root else {
             return .empty
         }
@@ -81,6 +121,16 @@ struct CossArrangement<Map: View, List: View>: View {
     }
 }
 
+private struct PromptLine: Identifiable {
+    var node: FileNode
+    var size: String
+    var share: String
+    var hot: Bool
+
+    var id: UUID { node.id }
+    var name: String { node.name }
+}
+
 private struct CossFacts {
     var headline: String
     var sentence: String
@@ -88,13 +138,14 @@ private struct CossFacts {
     var specs: [(label: String, value: String)]
     var counted: String
     var childCount: String
+    var itemsLabel: String
     var largest: String
     var skipped: String
     var caption: String
     var windowTitle: String
     var path: String
     var command: String
-    var lines: [(id: UUID, name: String, size: String, share: String, hot: Bool)]
+    var lines: [PromptLine]
 
     static let empty = CossFacts()
 
@@ -105,6 +156,7 @@ private struct CossFacts {
         specs = []
         counted = "—"
         childCount = "0"
+        itemsLabel = "0 items"
         largest = "—"
         skipped = "0"
         caption = ""
@@ -125,67 +177,51 @@ private struct CossFacts {
         let subject = selected ?? current
         let parentSize = subject.parent?.byteSize ?? subject.byteSize
         let share = ByteFormat.percent(subject.byteSize, of: parentSize)
-        let subjectSizeText = ByteFormat.bytes(subject.byteSize)
         let children = current.children
+        let countText = ByteFormat.count(children.count)
+        let itemsText = children.count == 1 ? "1 item" : "\(countText) items"
 
         headline = ByteFormat.bytes(current.byteSize)
         if let selected, selected.id != current.id {
             let of = selected.parent?.name ?? current.name
-            sentence = "\(selected.name) is \(subjectSizeText), \(share) of \(of)."
-            note = "\(kindName(selected.category)) in \(of)."
+            sentence = "\(selected.name) is \(ByteFormat.bytes(selected.byteSize)), \(share) of \(of)."
+            note = "\(selected.category.displayName) in \(of)."
         } else {
-            sentence = "\(children.count) items in \(current.name)."
+            sentence = "\(itemsText) in \(current.name)."
             note = "Folder size is the sum of the files inside."
         }
         specs = [
             ("Name", subject.name),
-            ("Size", subjectSizeText),
+            ("Size", ByteFormat.bytes(subject.byteSize)),
             ("Share", share),
-            ("Kind", kindName(subject.category))
+            ("Kind", subject.category.displayName)
         ]
         counted = ByteFormat.bytes(root.byteSize)
-        childCount = "\(children.count)"
-        // `children` is already maintained in descending byteSize order by DirectoryScanner and TreeEditor.
+        childCount = countText
+        itemsLabel = itemsText
         largest = children.first?.name ?? "—"
-        self.skipped = "\(skipped)"
-        caption = "\(subject.name)  ·  \(subjectSizeText)  ·  \(share)"
+        self.skipped = ByteFormat.count(skipped)
+        caption = "\(subject.name)  ·  \(ByteFormat.bytes(subject.byteSize))  ·  \(share)"
         windowTitle = current.name
         self.path = path
         command = subject.name
 
-        if includeLines, !children.isEmpty {
+        if includeLines {
             let focus = children.firstIndex { $0.id == subject.id } ?? 0
             let start = max(0, min(focus - 3, children.count - 8))
-            let end = min(children.count, start + 8)
-            var built: [(id: UUID, name: String, size: String, share: String, hot: Bool)] = []
-            built.reserveCapacity(end - start)
-            for idx in start..<end {
-                let node = children[idx]
+            let window = children.dropFirst(start).prefix(8)
+            lines = window.map { node in
                 let parent = node.parent?.byteSize ?? current.byteSize
-                built.append((
-                    node.id,
-                    node.name,
-                    ByteFormat.bytes(node.byteSize),
-                    ByteFormat.percent(node.byteSize, of: parent),
-                    node.id == subject.id && selected != nil
-                ))
+                return PromptLine(
+                    node: node,
+                    size: ByteFormat.bytes(node.byteSize),
+                    share: ByteFormat.percent(node.byteSize, of: parent),
+                    hot: node.id == subject.id && selected != nil
+                )
             }
-            lines = built
         } else {
             lines = []
         }
-    }
-}
-
-private func kindName(_ category: FileCategory) -> String {
-    switch category {
-    case .code: "Code"
-    case .images: "Images"
-    case .video: "Video"
-    case .audio: "Audio"
-    case .archives: "Archives"
-    case .documents: "Documents"
-    case .other: "Other"
     }
 }
 
@@ -225,9 +261,16 @@ private struct SpecList: View {
 }
 
 private struct FoundationScreen<Map: View, List: View>: View {
+    private enum Pane {
+        case map
+        case log
+    }
+
     var facts: CossFacts
     @ViewBuilder var map: () -> Map
     @ViewBuilder var list: () -> List
+
+    @State private var pane: Pane = .map
 
     var body: some View {
         HStack(spacing: 0) {
@@ -260,10 +303,10 @@ private struct FoundationScreen<Map: View, List: View>: View {
 
             VStack(spacing: 0) {
                 HStack(spacing: 6) {
-                    chip("Map", raised: true)
-                    chip("Log", raised: false)
+                    chip("Map", selected: pane == .map) { pane = .map }
+                    chip("Log", selected: pane == .log) { pane = .log }
                     Spacer()
-                    Text("\(facts.childCount) items")
+                    Text(facts.itemsLabel)
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(Theme.secondary)
                 }
@@ -271,13 +314,19 @@ private struct FoundationScreen<Map: View, List: View>: View {
                 .frame(height: 46)
                 Rectangle().fill(Theme.border).frame(height: 1)
                 HStack(spacing: 0) {
-                    map()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(CossChrome.well)
-                    Rectangle().fill(Theme.border).frame(width: 1)
-                    list()
-                        .frame(width: 360)
-                        .background(Theme.panel)
+                    if pane == .map {
+                        map()
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(CossChrome.well)
+                        Rectangle().fill(Theme.border).frame(width: 1)
+                        list()
+                            .frame(width: 360)
+                            .background(Theme.panel)
+                    } else {
+                        list()
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(Theme.panel)
+                    }
                 }
             }
             .background(CossChrome.card)
@@ -292,14 +341,18 @@ private struct FoundationScreen<Map: View, List: View>: View {
         .accessibilityLabel("Foundation")
     }
 
-    private func chip(_ title: String, raised: Bool) -> some View {
-        Text(title)
-            .font(.system(size: 13, weight: raised ? .semibold : .regular))
-            .foregroundStyle(raised ? Theme.text : Theme.secondary)
-            .padding(.horizontal, 10)
-            .frame(height: 28)
-            .background(raised ? Theme.press : Color.clear)
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+    private func chip(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 13, weight: selected ? .semibold : .regular))
+                .foregroundStyle(selected ? Theme.text : Theme.secondary)
+                .padding(.horizontal, 10)
+                .frame(height: 28)
+                .background(selected ? Theme.press : Color.clear)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -323,7 +376,7 @@ private struct ProductsScreen<Map: View>: View {
                     Text(facts.counted)
                         .font(.system(size: 13, design: .monospaced))
                         .foregroundStyle(Theme.text)
-                    Text("\(facts.childCount) items")
+                    Text(facts.itemsLabel)
                         .font(.system(size: 12))
                         .foregroundStyle(Theme.secondary)
                 }
@@ -352,10 +405,10 @@ private struct LedgerScreen<Map: View, List: View>: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
-                stat("Counted", facts.counted)
-                stat("Items", facts.childCount)
-                stat("Largest", facts.largest)
-                stat("Skipped", facts.skipped)
+                stat("Counted", facts.counted, leadingBorder: false)
+                stat("Items", facts.childCount, leadingBorder: true)
+                stat("Largest", facts.largest, leadingBorder: true)
+                stat("Skipped", facts.skipped, leadingBorder: true)
             }
             .background(CossChrome.card)
             Rectangle().fill(Theme.border).frame(height: 1)
@@ -383,7 +436,7 @@ private struct LedgerScreen<Map: View, List: View>: View {
         .accessibilityLabel("Ledger")
     }
 
-    private func stat(_ label: String, _ value: String) -> some View {
+    private func stat(_ label: String, _ value: String, leadingBorder: Bool) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(label.uppercased())
                 .font(.system(size: 11, weight: .semibold))
@@ -399,7 +452,7 @@ private struct LedgerScreen<Map: View, List: View>: View {
         .padding(.vertical, 16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .overlay(alignment: .leading) {
-            if label != "Counted" {
+            if leadingBorder {
                 Rectangle().fill(Theme.border).frame(width: 1)
             }
         }
@@ -409,6 +462,7 @@ private struct LedgerScreen<Map: View, List: View>: View {
 private struct PromptScreen<Map: View>: View {
     var facts: CossFacts
     @ViewBuilder var map: () -> Map
+    var onActivateLine: (FileNode) -> Void
 
     var body: some View {
         HStack(alignment: .top, spacing: 18) {
@@ -459,22 +513,28 @@ private struct PromptScreen<Map: View>: View {
                         .font(.system(size: 12, design: .monospaced))
                         .foregroundStyle(Theme.secondary)
                         .lineLimit(1)
-                    ForEach(facts.lines, id: \.id) { line in
-                        HStack(spacing: 8) {
-                            Circle()
-                                .fill(line.hot ? Theme.selection : Theme.secondary.opacity(0.7))
-                                .frame(width: 6, height: 6)
-                            Text(line.name)
-                                .foregroundStyle(line.hot ? Theme.text : Theme.secondary)
-                                .lineLimit(1)
-                            Spacer(minLength: 8)
-                            Text(line.size)
-                                .foregroundStyle(line.hot ? Theme.text : Theme.secondary)
-                            Text(line.share)
-                                .foregroundStyle(Theme.secondary)
-                                .frame(width: 52, alignment: .trailing)
+                    ForEach(facts.lines) { line in
+                        Button {
+                            onActivateLine(line.node)
+                        } label: {
+                            HStack(spacing: 8) {
+                                Circle()
+                                    .fill(line.hot ? Theme.selection : Theme.secondary.opacity(0.7))
+                                    .frame(width: 6, height: 6)
+                                Text(line.name)
+                                    .foregroundStyle(line.hot ? Theme.text : Theme.secondary)
+                                    .lineLimit(1)
+                                Spacer(minLength: 8)
+                                Text(line.size)
+                                    .foregroundStyle(line.hot ? Theme.text : Theme.secondary)
+                                Text(line.share)
+                                    .foregroundStyle(Theme.secondary)
+                                    .frame(width: 52, alignment: .trailing)
+                            }
+                            .font(.system(size: 12, design: .monospaced))
+                            .contentShape(Rectangle())
                         }
-                        .font(.system(size: 12, design: .monospaced))
+                        .buttonStyle(.plain)
                     }
                 }
                 .padding(.horizontal, 16)
@@ -509,12 +569,10 @@ private struct PromptScreen<Map: View>: View {
     }
 
     private var promptRows: [(label: String, value: String)] {
-        var rows = [
+        [
             ("Items", facts.childCount),
             ("Counted", facts.counted)
-        ]
-        rows.append(contentsOf: facts.specs)
-        return rows
+        ] + facts.specs
     }
 
     private func light(_ color: Color) -> some View {
